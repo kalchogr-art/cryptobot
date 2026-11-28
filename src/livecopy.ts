@@ -2122,7 +2122,9 @@ export class MultiCoinEngine {
   }
   private async orderLog(s:Session,oid:string,coin:string,action:string,at:number,details:any){
     const eventId=oid+':'+action+':'+at;
-    await this.db.prepare(`INSERT OR IGNORE INTO mc_watch_order_events(session_id,event_id,at,oid,coin,action,payload) VALUES(?,?,?,?,?,?,?)`).bind(s.id,eventId,at,oid,coin,action,JSON.stringify({at,oid,coin,action,...details})).run();
+    // High-volume ORDER_SEEN / ORDER_CHANGED / ORDER_DISAPPEARED audit writes disabled.
+    // Keep in-memory order tracking and mirror logic intact; never touch mc_watch_events.
+    void eventId; void details;
     s.orderChanges=(s.orderChanges||0)+1;
   }
   async orders(limit:number){await this.tables();const s=await this.get();if(!s)return{ok:true,active:[],history:[]};
