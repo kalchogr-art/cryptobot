@@ -19,7 +19,7 @@ const LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD = 60; // approx $6 position margin at 
  * LIVE COPY V2.3 STAGE18 - consolidated single source.
  * All runtime TypeScript modules from the uploaded archive are namespaced here.
  * Original index-stage15-preserved-all-projects.ts is intentionally excluded.
- * Stage15 controller and dashboard are active; Stage14 is retained as an isolated legacy implementation.
+ * Stage18 controller and dashboard are active (legacy Stage15 namespace retained for compatibility). Stage14 is isolated.
  * This is a source consolidation, NOT a production deployment or trading safety certification.
  * STAGE18 PATCH: Allow mixed-case Hyperliquid asset symbols (e.g. kPEPE)
  * consistently in event validation, order intents, ledger and manual close.
@@ -884,7 +884,7 @@ namespace M_live_copy_controller_v2_3_stage15 {
 
 
 type Env=LiveCopyEnv & {LIVE_COPY_LEVERAGE_VERIFIED?:string;LIVE_COPY_AUTO_EXECUTION_ENABLED?:string;LIVE_COPY_ADMIN_TOKEN?:string;DB?:{prepare(sql:string):{bind(...args:any[]):{first<T>():Promise<T|null>;all<T>():Promise<{results:T[]}>}}}};
-type Storage={get<T>(key:string):Promise<T|undefined>;put(key:string,value:unknown):Promise<void>;setAlarm?(when:number):Promise<void>;deleteAlarm?():Promise<void>};
+type Storage={get<T>(key:string):Promise<T|undefined>;put(key:string,value:unknown):Promise<void>;setAlarm?(when:number):Promise<void>;deleteAlarm?():Promise<void>;list?<T>(options:{prefix:string;limit?:number}):Promise<Map<string,T>>;delete?(key:string|string[]):Promise<unknown>};
 type State={storage:Storage};
 type Coin=CopyCoinState & {lastWhaleTarget:number;lastPrice:number;lastEventAt:number;episode:number;needsSourceRebase?:boolean};
 type Snapshot={version:2;mode:'STOPPED'|'RUNNING';sessionKind?:'DRY_RUN'|'LIVE';startedAt:number|null;coins:Record<string,Coin>;seen:Record<string,number>;recent:{at:number;kind:string;coin?:string;detail?:string}[];skippedCoins?:Record<string,{at:number;kind:string;reason:string;count:number}>};
@@ -1197,7 +1197,15 @@ export class LiveCopyControllerStage7 {
   }
 
   // Alarms are serialized by the Durable Object. Never overwrite fresh state from /sync.
+  private resetRunning=false;
+  private activeOperations=0;
   async alarm():Promise<void>{
+    if(this.resetRunning)return;
+    this.activeOperations++;
+    try{await this.alarmCore();}finally{this.activeOperations--;}
+  }
+  private async alarmCore():Promise<void>{
+    if(await this.state.storage.get('live_copy_v23_reset_incomplete'))return;
     const s=await this.load();
     if(s.mode!=='RUNNING')return;
     try{
@@ -1235,6 +1243,73 @@ export class LiveCopyControllerStage7 {
   }
   private async halt(reason:string,coin?:string){this.liveArmAt=null;await this.state.storage.put('live_copy_v23_stage15_live_arm',null);const s=await this.load();s.mode='STOPPED';this.audit(s,'LIVE_HALTED',coin,reason);await this.save(s);if(this.state.storage.deleteAlarm)await this.state.storage.deleteAlarm();}
   async fetch(request:Request):Promise<Response>{
+    if(!this.env.LIVE_COPY_ADMIN_TOKEN||request.headers.get('authorization')!==`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`)return json({ok:false,error:'UNAUTHORIZED'},401);
+    const path=new URL(request.url).pathname;
+    if(this.resetRunning)return json({ok:false,error:'FULL_RESET_BUSY'},409);
+    if(path==='/full-reset'&&request.method==='POST'){
+      if(this.activeOperations)return json({ok:false,error:'OPERATIONS_IN_FLIGHT_RETRY'},409);
+      this.resetRunning=true;
+      try{return await this.fullReset(request);}finally{this.resetRunning=false;}
+    }
+    this.activeOperations++;
+    try{
+      if(request.method==='POST'&&await this.state.storage.get('live_copy_v23_reset_incomplete'))
+        return json({ok:false,error:'FULL_RESET_INCOMPLETE_RETRY_RESET'},409);
+      return await this.fetchCore(request);
+    }finally{this.activeOperations--;}
+  }
+  private async fullReset(request:Request):Promise<Response>{
+    const storage=this.state.storage;
+    let body:any;try{body=await request.json();}catch{return json({ok:false,error:'INVALID_JSON'},400);}
+    if(body?.confirm!=='DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY')return json({ok:false,error:'EXPLICIT_RESET_CONFIRMATION_REQUIRED'},400);
+    if((await this.load()).mode!=='STOPPED')return json({ok:false,error:'STOP_LIVE_COPY_FIRST'},409);
+    if(!storage.list||!storage.delete||!storage.deleteAlarm)return json({ok:false,error:'RESET_STORAGE_METHODS_UNAVAILABLE'},503);
+    const source=(this.env as any).TRADER_WATCH;
+    if(!source)return json({ok:false,error:'TRADER_WATCH_BINDING_MISSING'},503);
+    let marked=false;
+    try{
+      const ledger=await this.ledger();
+      const unresolved=Object.values(ledger.intents).filter(i=>['PREPARED','SUBMITTING','UNKNOWN','PARTIAL'].includes(i.status));
+      if(unresolved.length)return json({ok:false,error:'RESET_UNRESOLVED_EXCHANGE_INTENTS',count:unresolved.length},409);
+      // Fresh exchange verification; do not close/cancel anything automatically.
+      for(let pass=0;pass<2;pass++){
+        const user=this.env.HYPERLIQUID_MASTER_ACCOUNT?.trim()||'';
+        if(!/^0x[0-9a-fA-F]{40}$/.test(user))throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');
+        const stateResponse=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'clearinghouseState',user})});
+        if(!stateResponse.ok)throw Error('RESET_ACCOUNT_HTTP_'+stateResponse.status);
+        const state:any=await stateResponse.json();
+        if(!Array.isArray(state?.assetPositions)||state.assetPositions.some((e:any)=>e?.position?.szi===null||e?.position?.szi===undefined||!Number.isFinite(Number(e.position.szi))))throw Error('RESET_ACCOUNT_RESPONSE_INVALID');
+        const positions=state.assetPositions.filter((e:any)=>Number(e.position.szi)!==0);
+        if(positions.length)return json({ok:false,error:'RESET_EXCHANGE_POSITIONS_PRESENT',count:positions.length},409);
+        const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
+        if(!r.ok)throw Error('RESET_OPEN_ORDERS_HTTP_'+r.status);
+        const orders=await r.json();if(!Array.isArray(orders))throw Error('RESET_OPEN_ORDERS_INVALID');
+        if(orders.length)return json({ok:false,error:'RESET_EXCHANGE_ORDERS_PRESENT',count:orders.length},409);
+      }
+      const stub=source.getByName?source.getByName('btc-trader-watch-v1'):source.get(source.idFromName('btc-trader-watch-v1'));
+      const sourceCheck=await stub.fetch(new Request('https://trader-watch/multi/full-reset-check',{method:'POST',headers:{authorization:`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`}}));
+      if(!sourceCheck.ok)return json({ok:false,error:'SOURCE_RESET_PREFLIGHT_FAILED',detail:await sourceCheck.text()},409);
+      await storage.put('live_copy_v23_reset_incomplete',true);marked=true;
+      this.liveArmAt=null;this.markCache=null;this.liveOverviewCache=null;
+      await storage.deleteAlarm();
+      const upstream=await stub.fetch(new Request('https://trader-watch/multi/full-reset',{method:'POST',headers:{authorization:`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`,'content-type':'application/json'},body:JSON.stringify({confirm:body.confirm})}));
+      const sourceResult:any=await upstream.json();
+      if(!upstream.ok||!sourceResult.ok)throw Error('SOURCE_RESET_FAILED: '+JSON.stringify(sourceResult));
+      // Delete all controller-owned keys, including historical archive objects.
+      // Keep the failure marker until the very last operation; unrelated keys survive.
+      let deleted=0;
+      for(;;){
+        const page=await storage.list({prefix:'live_copy_v23_',limit:128});
+        const keys=[...page.keys()].filter(k=>k!=='live_copy_v23_reset_incomplete');
+        if(!keys.length)break;
+        await storage.delete(keys);deleted+=keys.length;
+      }
+      await this.save(fresh());
+      await storage.delete('live_copy_v23_reset_incomplete');
+      return json({ok:true,reset:true,mode:'STOPPED',controller_keys_deleted:deleted,source:sourceResult,positions_untouched:true,next_step:'START MULTI WATCH, then START LIVE COPY'});
+    }catch(e){return json({ok:false,error:marked?'FULL_RESET_INCOMPLETE_RETRY_RESET':'FULL_RESET_PREFLIGHT_FAILED',detail:String(e)},503);}
+  }
+  private async fetchCore(request:Request):Promise<Response>{
     if(!this.env.LIVE_COPY_ADMIN_TOKEN||request.headers.get('authorization')!==`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`)return json({ok:false,error:'UNAUTHORIZED'},401);
     const path=new URL(request.url).pathname;
     const s=await this.load();
@@ -1299,7 +1374,7 @@ export class LiveCopyControllerStage7 {
         return json(data);
       }catch(e){return json({ok:false,error:'LIVE_OVERVIEW_READ_FAILED',detail:String(e)},503);}
     }
-    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_PARTIAL_REVERSAL_CATCHUP',mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS,source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_FULL_RESET_REAL_SESSION',reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS,source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -1669,8 +1744,10 @@ export class LiveCopyControllerStage7 {
     if(typeof coin!=='string'||!/^[A-Za-z0-9]{2,20}$/.test(coin)||typeof fill_id!=='string'||!fill_id||fill_id.length>180||!finite(whale_target_qty)||!finite(whale_before_qty)||!finite(price)||price<=0||!Number.isInteger(sz_decimals)||sz_decimals<0||sz_decimals>8||!finite(time)||time<=0)return json({ok:false,error:'INVALID_EVENT'},400);
     if(s.sessionKind==='LIVE'&&!this.liveAuthorized(s)){await this.halt('LIVE_EVENT_NOT_AUTHORIZED');return json({ok:false,error:'LIVE_EVENT_NOT_AUTHORIZED',stopped:true},409);}
     if(s.sessionKind!=='LIVE'&&this.liveEnabled()){await this.halt('DRY_RUN_CONFIG_CHANGED');return json({ok:false,error:'DRY_RUN_CONFIG_CHANGED',stopped:true},409);}
+    const normalizedEventMs=time<1e11?time*1000:time;
+    if(s.startedAt!==null&&normalizedEventMs<s.startedAt)return json({ok:true,ignored:true,reason:'BEFORE_SESSION_START',exchange_order_sent:false});
     if(this.liveAuthorized(s)){
-      const eventMs=time<1e11?time*1000:time;
+      const eventMs=normalizedEventMs;
       if(Date.now()-eventMs>120000||eventMs-Date.now()>30000)
         return json({ok:false,error:'STALE_OR_FUTURE_WHALE_FILL',eventMs},409);
     }
@@ -2092,10 +2169,10 @@ export interface LiveDashboardEnv {
   LIVE_COPY_ADMIN_TOKEN?: string;
   LIVE_COPY_CONTROLLER?: { idFromName(name: string): unknown; get(id: unknown): {fetch(request: Request): Promise<Response>} };
 }
-const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hyperliquid LIVE COPY · Stage 10</title><style>
+const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hyperliquid LIVE COPY · Stage 18 · Full Reset</title><style>
 :root{color-scheme:dark}body{font:14px system-ui;background:#0e1624;color:#e6edf7;max-width:1250px;margin:auto;padding:18px}section{background:#172539;border:1px solid #31445d;border-radius:13px;padding:16px;margin:14px 0}h1{font-size:24px}small,.muted{color:#a8b7cb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.card{padding:14px;background:#21334b;border-radius:10px}.card b{font-size:23px;display:block;margin-top:7px}button,input{border-radius:9px;padding:11px;border:1px solid #4a5f7a;color:white;background:#254b80}button{cursor:pointer}button:disabled{opacity:.4;cursor:not-allowed}.danger{background:#842e3c}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}table{width:100%;border-collapse:collapse}td,th{padding:10px;text-align:left;border-bottom:1px solid #34465e}th{color:#a8b7cb}#message{white-space:pre-wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}</style></head><body>
-<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 15</small></h1><p class="muted">Контролен панел за Stage 15. START включва автоматично D1 синхронизиране през 5 секунди. Реални поръчки се разрешават САМО с два server-side флага и изрично потвърждение. STOP спира новите поръчки, не затваря позиции.</p>
-<section><div class="bar"><input id="token" type="password" autocomplete="off" placeholder="LIVE_COPY_ADMIN_TOKEN"><button id="connect">🔗 СВЪРЖИ</button><button id="refresh">↻ REFRESH</button><button id="sync">↻ SYNC NEW FILLS</button><button id="start">▶ START · AUTO SYNC</button><button id="stop">■ STOP</button><button id="all" class="danger" disabled title="Изисква STOP и разрешение за реално затваряне">CLOSE ALL · НЕАКТИВНО</button></div><p id="connection" role="status" class="muted">Връзка: НЕСВЪРЗАН</p><p class="muted">Екранът се обновява автоматично през 5 сек, когато е отворен.</p><p id="message" role="status">Въведи администраторския токен и натисни СВЪРЖИ.</p></section>
+<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · FULL RESET</small></h1><p class="muted">Stage 18 · Реална сесия · Cross 10x · $20 начален номинал · $60 максимум на монета за нова експозиция. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции, ордери или непотвърдени изпълнения.</p>
+<section><div class="bar"><input id="token" type="password" autocomplete="off" placeholder="LIVE_COPY_ADMIN_TOKEN"><button id="connect">🔗 СВЪРЖИ</button><button id="refresh">↻ REFRESH</button><button id="sync">↻ SYNC NEW FILLS</button><button id="start">▶ START · AUTO SYNC</button><button id="stop">■ STOP</button><button id="full-reset" class="danger" disabled>FULL RESET</button><button id="all" class="danger" disabled title="Изисква STOP и разрешение за реално затваряне">CLOSE ALL · НЕАКТИВНО</button></div><p id="connection" role="status" class="muted">Връзка: НЕСВЪРЗАН</p><p class="muted">Екранът се обновява автоматично през 5 сек, когато е отворен.</p><p id="message" role="status">Въведи администраторския токен и натисни СВЪРЖИ.</p></section>
 <section><h2>LIVE COPY · OVERVIEW <small>Реални данни · текуща сесия</small></h2>
 <div class="cards">
 <div class="card">Капитал (референтен)<b id="ov-capital">$100.00</b></div>
@@ -2143,19 +2220,28 @@ async function refreshOverview(force=false){
  }catch(e){$('overview-note').textContent='OVERVIEW: '+String(e);}
  finally{overviewBusy=false;}
 }
-let refreshBusy=false;
-async function refresh(silent=false){if(refreshBusy)return;refreshBusy=true;try{const d=await call('status');$('mode').textContent=d.mode||'—';$('real').textContent=d.trading_enabled?'LIVE ACTIVE':(d.auto_execution_configured?'LIVE ARMED':'DRY RUN');$('coins').textContent=(d.coins||[]).length;$('intents').textContent=d.ledger_intents??'—';$('fills').textContent=d.processed_event_ids??'—';$('all').disabled=!(d.manual_close_enabled&&d.mode==='STOPPED');$('positions').innerHTML=(d.coins||[]).map(p=>'<tr><td>'+esc(p.coin)+'</td><td>'+esc(p.lastWhaleTarget)+'</td><td>'+esc(p.confirmedOwnQty)+'</td><td>'+esc(p.pendingIntentId||'—')+'</td><td>'+esc(p.suspended?'SUSPENDED':'TRACKING')+'</td><td><button class=\"danger\" data-close=\"'+esc(p.coin)+'\" '+(d.manual_close_enabled&&d.mode==='STOPPED'?'':'disabled')+'>CLOSE</button></td></tr>').join('')||'<tr><td colspan="6">Няма проследявани монети</td></tr>';const skipped=Array.isArray(d.skipped_coins)?d.skipped_coins:[];
+let refreshBusy=false,resetUiBusy=false;
+async function refresh(silent=false){if(refreshBusy)return;refreshBusy=true;try{const d=await call('status');$('mode').textContent=d.mode||'—';$('real').textContent=d.trading_enabled?'LIVE ACTIVE':(d.auto_execution_configured?'LIVE ARMED':'DRY RUN');$('coins').textContent=(d.coins||[]).length;$('intents').textContent=d.ledger_intents??'—';$('fills').textContent=d.processed_event_ids??'—';$('all').disabled=!(d.manual_close_enabled&&d.mode==='STOPPED');$('full-reset').disabled=d.mode!=='STOPPED'||resetUiBusy;$('start').disabled=!!d.reset_incomplete;if(d.reset_incomplete)$('connection').textContent='FULL RESET INCOMPLETE · повтори FULL RESET';$('positions').innerHTML=(d.coins||[]).map(p=>'<tr><td>'+esc(p.coin)+'</td><td>'+esc(p.lastWhaleTarget)+'</td><td>'+esc(p.confirmedOwnQty)+'</td><td>'+esc(p.pendingIntentId||'—')+'</td><td>'+esc(p.suspended?'SUSPENDED':'TRACKING')+'</td><td><button class=\"danger\" data-close=\"'+esc(p.coin)+'\" '+(d.manual_close_enabled&&d.mode==='STOPPED'?'':'disabled')+'>CLOSE</button></td></tr>').join('')||'<tr><td colspan="6">Няма проследявани монети</td></tr>';const skipped=Array.isArray(d.skipped_coins)?d.skipped_coins:[];
 $('skipped-coins').innerHTML=skipped.length?skipped.map(x=>'<tr><td><b>'+esc(x.coin)+'</b></td><td>'+esc(x.reason)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(new Date(x.at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}))+'</td><td>'+esc(x.count)+'</td></tr>').join(''):'<tr><td colspan="5">Няма пропуснати сигнали</td></tr>';
-$('recent').textContent=JSON.stringify(d.recent||[],null,2);$('connection').textContent='Връзка: СВЪРЗАН · '+(d.mode||'STATUS OK');void refreshOverview();if(!silent)$('message').textContent='Данните са обновени. LIVE изпълнението е '+(d.trading_enabled?'включено':'изключено')+'.';}catch(e){$('connection').textContent='Връзка: НЕСВЪРЗАН';$('message').textContent='Грешка при обновяването: '+String(e);}finally{refreshBusy=false;}}
+$('recent').textContent=JSON.stringify(d.recent||[],null,2);$('connection').textContent=d.reset_incomplete?'FULL RESET INCOMPLETE · повтори FULL RESET':'Връзка: СВЪРЗАН · '+(d.mode||'STATUS OK');void refreshOverview();if(!silent)$('message').textContent='Данните са обновени. LIVE изпълнението е '+(d.trading_enabled?'включено':'изключено')+'.';}catch(e){$('connection').textContent='Връзка: НЕСВЪРЗАН';$('message').textContent='Грешка при обновяването: '+String(e);}finally{refreshBusy=false;}}
 async function control(action){try{const status=await call('status');const live=action==='start'&&status.auto_execution_configured;if(!confirm(live?'ВНИМАНИЕ: START ще изпраща РЕАЛНИ поръчки в Hyperliquid. Продължи?':action==='start'?'Стартирай DRY RUN синхронизацията?':'STOP спира новите ордери, но НЕ затваря позиции. Продължи?'))return;if(live&&!confirm('ПОТВЪРДИ ОТНОВО: реална търговия с 10x ливъридж.'))return;await call(action,'POST',live?{confirm:'START_REAL_HYPERLIQUID_COPY'}:{});overviewLastFetch=0;await refresh();}catch(e){$('message').textContent='Грешка: '+String(e);}}
 $('sync').onclick=async()=>{try{const d=await call('sync','POST');$('message').textContent=JSON.stringify(d,null,2);await refresh();}catch(e){$('message').textContent=String(e);}};$('connect').onclick=refresh;$('token').addEventListener('keydown',e=>{if(e.key==='Enter')refresh();});$('refresh').onclick=()=>refresh(false);$('start').onclick=()=>control('start');$('stop').onclick=()=>control('stop');
 // UI-only poll: GET /status, no manual /sync or Hyperliquid calls.
-setInterval(()=>{if($('token').value.trim() && document.visibilityState==='visible')void refresh(true);},5000);
+setInterval(()=>{if(!resetUiBusy && $('token').value.trim() && document.visibilityState==='visible')void refresh(true);},5000);
 async function closeCommand(action,coin){
  if(!confirm('РЕАЛНА ПОРЪЧКА: '+action+' '+(coin||'ALL')+'. Копирането трябва да е спряно. Продължи?'))return;
  if(!confirm('ПОТВЪРДИ ОТНОВО: затваряне на реални позиции в Hyperliquid.'))return;
  try{const command_id='manual-'+crypto.randomUUID();const d=await call(action,'POST',{coin,command_id,confirm:'CLOSE_REAL_HYPERLIQUID_POSITION'});$('message').textContent=JSON.stringify(d,null,2);await refresh();}catch(e){$('message').textContent=String(e);}
 }
+$('full-reset').onclick=async()=>{
+ if(resetUiBusy)return;
+ if(!confirm('НЕОБРАТИМО: изтриване на LIVE COPY и MultiCoin историята (D1 + Durable Objects). Спри и двата модула предварително. Продължи?'))return;
+ if(prompt('Въведи FULL RESET за окончателно потвърждение')!=='FULL RESET')return;
+ resetUiBusy=true;$('full-reset').disabled=true;
+ try{const r=await call('full-reset','POST',{confirm:'DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY'});overviewLastFetch=0;await refresh(true);$('message').textContent='FULL RESET: OK. Стартирай MultiCoin Watch, след това LIVE COPY. '+JSON.stringify(r);}
+ catch(e){$('message').textContent='FULL RESET: '+String(e);}
+ finally{resetUiBusy=false;$('full-reset').disabled=$('mode').textContent!=='STOPPED';}
+};
 $('all').onclick=()=>closeCommand('close-all');
 $('positions').addEventListener('click',e=>{const b=e.target.closest('[data-close]');if(b)closeCommand('close',b.getAttribute('data-close'));});
 </script></body></html>`;
@@ -2166,7 +2252,7 @@ export async function serveLiveCopyDashboard(request:Request,env:LiveDashboardEn
  if(!url.pathname.startsWith('/live-copy/api/'))return null;
  if(!env.LIVE_COPY_ADMIN_TOKEN || request.headers.get('authorization')!==`Bearer ${env.LIVE_COPY_ADMIN_TOKEN}`)return json({ok:false,error:'UNAUTHORIZED'},401);
  const action=url.pathname.slice('/live-copy/api/'.length);
- if(!['status','overview','start','stop','sync','account','close','close-all'].includes(action))return json({ok:false,error:'NOT_CONNECTED',detail:'Manual close requires STOP, both server-side flags and explicit confirmation.'},501);
+ if(!['status','overview','start','stop','sync','account','close','close-all','full-reset'].includes(action))return json({ok:false,error:'NOT_CONNECTED',detail:'Manual close requires STOP, both server-side flags and explicit confirmation.'},501);
  if((['status','overview'].includes(action)&&request.method!=='GET')||(!['status','overview'].includes(action)&&request.method!=='POST'))return json({ok:false,error:'METHOD_NOT_ALLOWED'},405);
  if(!env.LIVE_COPY_CONTROLLER)return json({ok:false,error:'CONTROLLER_BINDING_MISSING'},503);
  try{const id=env.LIVE_COPY_CONTROLLER.idFromName('live-copy-v23');const stub=env.LIVE_COPY_CONTROLLER.get(id);const upstream=await stub.fetch(new Request('https://live-copy.internal/'+action,{method:request.method,headers:{authorization:`Bearer ${env.LIVE_COPY_ADMIN_TOKEN}`,...(request.method==='POST'?{'content-type':'application/json'}:{})},...(request.method==='POST'?{body:await request.text()}:{})}));return new Response(upstream.body,{status:upstream.status,headers:{'content-type':'application/json','cache-control':'no-store'}});}catch(e){return json({ok:false,error:'CONTROLLER_UNAVAILABLE',detail:String(e)},503);}
@@ -2291,10 +2377,22 @@ export class MultiCoinEngine {
     // First start, or resumption: snapshot existing target positions to prevent copying inherited exposure.
     const state:any=await info({type:'clearinghouseState',user:MC_WALLET});
     const existing:Record<string,number>={};for(const x of state.assetPositions||[]){const p=x.position||{};existing[p.coin]=asNum(p.szi);}
-    if(s.fills===0&&Object.keys(s.positions).length===0){s.baseline=existing;s.ignored=Object.fromEntries(Object.entries(existing).filter(([,q])=>sign(q)!==0).map(([c])=>[c,true]));s.cursor=Date.now();}
+    if(s.fills===0&&Object.keys(s.positions).length===0){s.baseline=existing;s.ignored=Object.fromEntries(Object.entries(existing).filter(([,q])=>sign(q)!==0).map(([c])=>[c,true]));s.started=Date.now();s.cursor=s.started;}
     s.active=true;s.lastError=null;await this.put(s);return this.status();
   }
   async stop(){const s=await this.get();if(!s)return{ok:true,active:false};s.active=false;await this.put(s);return this.status();}
+  async fullReset(){
+    if((await this.get())?.active)throw Error('STOP_MULTICOIN_FIRST');
+    await this.tables();
+    if(typeof this.db.batch!=='function')throw Error('D1_BATCH_UNAVAILABLE');
+    const results=await this.db.batch(['mc_watch_events','mc_watch_closed','mc_watch_order_events'].map(t=>this.db.prepare('DELETE FROM '+t)));
+    if(!Array.isArray(results)||results.length!==3||results.some((r:any)=>!r.success))throw Error('D1_RESET_BATCH_FAILED');
+    await this.storage.delete('mcTargetPositionObserverV1');
+    await this.put(fresh());
+    for(const t of ['mc_watch_events','mc_watch_closed','mc_watch_order_events']){
+      if(await this.db.prepare('SELECT 1 AS present FROM '+t+' LIMIT 1').first())throw Error('D1_RESET_NOT_EMPTY:'+t);
+    }
+  }
   async newSession(){await this.tables();const old=await this.get();if(old?.active)throw Error('STOP_BEFORE_NEW_SESSION');await this.put(fresh());return this.status();}
   private async log(s:Session,id:string,at:number,coin:string,action:string,details:any){await this.db.prepare(`INSERT OR IGNORE INTO mc_watch_events(session_id,fill_id,at,coin,action,payload) VALUES(?,?,?,?,?,?)`).bind(s.id,id,at,coin,action,JSON.stringify(details)).run();}
   private async close(s:Session,p:Position,at:number,price:number,id:string){const net=p.gross-p.fees;const row={...p,closed:at,exit:price,net,direction:sign(p.qty)>=0?'LONG':'SHORT'};
@@ -2589,6 +2687,7 @@ export class MultiCoinEngine {
       const seen=new Set<string>();
       const freshFills:any[]=[];
       for(const f of fills){
+        if(!Number.isFinite(Number(f.time))||Number(f.time)<s.started)continue;
         const id=String(f.coin)+':'+String(f.tid??f.hash??'')+':'+String(f.hash||'');
         if(seen.has(id))continue;
         seen.add(id);
@@ -4155,7 +4254,14 @@ export class TraderWatch {
     ws.addEventListener('error', down);
   }
 
+  private multiResetRunning=false;
+  private multiOperations=0;
   async alarm(): Promise<void> {
+    if(this.multiResetRunning)return;
+    this.multiOperations++;
+    try{if(!await this.ctx.storage.get('multiCoinResetIncomplete'))await this.alarmCore();}finally{this.multiOperations--;}
+  }
+  private async alarmCore(): Promise<void> {
     const multi = new MultiCoinEngine(this.ctx.storage,this.env.DB);
     const mc = await multi.get();
     if(mc?.active){await multi.poll();await this.ctx.storage.setAlarm(Date.now()+10000);return;}
@@ -4390,6 +4496,33 @@ export class TraderWatch {
   }
 
   async fetch(request: Request): Promise<Response> {
+    const path=new URL(request.url).pathname;
+    if(this.multiResetRunning)return response({ok:false,error:'MULTI_RESET_BUSY'},409);
+    if(path==='/multi/full-reset'||path==='/multi/full-reset-check'){
+      if(request.method!=='POST'||!this.env.LIVE_COPY_ADMIN_TOKEN||request.headers.get('authorization')!==`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`)return response({ok:false,error:'UNAUTHORIZED'},401);
+      if(this.multiOperations||this.resetBusy)return response({ok:false,error:'MULTI_OPERATIONS_IN_FLIGHT_RETRY'},409);
+      this.multiResetRunning=true;
+      try{
+        const multi=new MultiCoinEngine(this.ctx.storage,this.env.DB);
+        if((await multi.get())?.active||this.s.active)return response({ok:false,error:'STOP_MULTICOIN_AND_LEGACY_WATCH_FIRST'},409);
+        if(path.endsWith('-check'))return response({ok:true});
+        const body:any=await request.json();
+        if(body?.confirm!=='DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY')return response({ok:false,error:'EXPLICIT_RESET_CONFIRMATION_REQUIRED'},400);
+        await this.ctx.storage.put('multiCoinResetIncomplete',true);
+        await this.ctx.storage.deleteAlarm();
+        await multi.fullReset();
+        await this.ctx.storage.delete('multiCoinResetIncomplete');
+        return response({ok:true,active:false,d1_tables_cleared:['mc_watch_events','mc_watch_closed','mc_watch_order_events'],source_storage_reset:true});
+      }catch(e){return response({ok:false,error:'MULTI_RESET_FAILED',detail:String(e)},503);}
+      finally{this.multiResetRunning=false;}
+    }
+    this.multiOperations++;
+    try{
+      if(path.startsWith('/multi/')&&await this.ctx.storage.get('multiCoinResetIncomplete'))return response({ok:false,error:'MULTI_RESET_INCOMPLETE_RETRY_FULL_RESET'},409);
+      return await this.fetchCore(request);
+    }finally{this.multiOperations--;}
+  }
+  private async fetchCore(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     if(path.startsWith("/multi/")) {
