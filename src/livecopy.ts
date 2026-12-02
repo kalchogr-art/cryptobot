@@ -1305,7 +1305,7 @@ export class LiveCopyControllerStage7 {
       // Fail closed on restart: never silently backfill a stopped interval.
       // Existing owned positions require explicit reconciliation/handling, not a fresh anchor.
       if(this.liveEnabled()){
-        const ledger=await this.ledger();
+        let ledger=await this.ledger();
         let openCoins=Object.entries(ledger.confirmedByCoin)
           .filter(([,q])=>Math.abs(q)>1e-9).map(([coin])=>coin);
         // START AFTER CLOSE ALL: A filled manual close can leave stale ledger quantity,
