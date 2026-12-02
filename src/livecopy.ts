@@ -1,4 +1,4 @@
-// STAGE18 SOURCE-REDUCTION GUARD (2026-11-20): Never increase copy exposure on a source PARTIAL_CLOSE / CLOSE. Preserve desired target and record skipped mismatch.
+// STAGE18 SOURCE-.REDUCTION GUARD (2026-11-20): Never increase copy exposure on a source PARTIAL_CLOSE / CLOSE. Preserve desired target and record skipped mismatch.
 // Stage18 reconciliation: per-intent historical OID matching; rate-limited reconciliation; no trade sizing changes.
 // STAGE18 SKIP-RECORD-CLEAR: definitive no-order rejects never become UNKNOWN; terminal IOC partials resolve; dropped source fills are never replayed. Genuine uncertain writes retain exchange reconciliation.
 // STAGE18 FAST COIN RECOVERY: resolved markers checked each 5s, rejected historical orders no longer hold coin forever; skipped live fills retried immediately after verified resolution while fresh. No margin change.
