@@ -1238,6 +1238,10 @@ export class LiveCopyControllerStage7 {
     const s=await this.load();
     await this.restoreLiveArm(s);
     if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_PARTIAL_REVERSAL_CATCHUP',mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS,source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/archive-summary'){
+      const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
+      return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
+    }
     if(request.method!=='POST')return json({ok:false,error:'NOT_FOUND'},404);
     let body:any={};try{body=await request.json();}catch{return json({ok:false,error:'INVALID_JSON'},400);}
     if(path==='/stop'){this.liveArmAt=null;await this.state.storage.put('live_copy_v23_stage15_live_arm',null);s.mode='STOPPED';this.audit(s,'STOP');await this.save(s);if(this.state.storage.deleteAlarm)await this.state.storage.deleteAlarm();return json({ok:true,mode:s.mode,positions_untouched:true});}
@@ -1295,7 +1299,7 @@ export class LiveCopyControllerStage7 {
             }
           }
           const unresolved=Object.values(ledger.intents).filter(i=>unresolvedStatuses.has(i.status));
-          if(report.rows.some(r=>r.status!=='MATCH'&&r.status!=='UNRESOLVED_INTENT'))return json({ok:false,error:'PRE_START_RECONCILIATION_BLOCKED',report},409);
+          if(report.rows.some(r=>r.status!=='MATCH'&&r.status!=='UNRESOLVED_INTENT') && account.positions.some(p=>Math.abs(p.qty)>1e-10))return json({ok:false,error:'PRE_START_RECONCILIATION_BLOCKED',report},409);
           const pending=await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number}>>('live_copy_v23_pending_exchange')||{};
           for(const i of unresolved){
             if(!pending[i.coin])pending[i.coin]={intentId:i.id,firstSeen:Date.now(),lastCheck:0,emptyChecks:0};
@@ -1308,55 +1312,68 @@ export class LiveCopyControllerStage7 {
         let ledger=await this.ledger();
         let openCoins=Object.entries(ledger.confirmedByCoin)
           .filter(([,q])=>Math.abs(q)>1e-9).map(([coin])=>coin);
-        // START AFTER CLOSE ALL: A filled manual close can leave stale ledger quantity,
-        // suspended ownership or an absent local coin state. Never trust a UI flat
-        // indication alone: independently confirm an entirely FLAT perp account
-        // twice and zero resting orders, then repair ONLY the confirmed quantity.
-        // Preserve historical intents, fills, source cursor rules and manual-close audit.
-        if(openCoins.length && openCoins.some(coin=>!s.coins[coin]||ledger.suspendedCoins[coin])){
-          const unresolvedStatuses=new Set(['PREPARED','SUBMITTING','UNKNOWN','PARTIAL']);
-          const hasUnresolved=Object.values(ledger.intents).some(i=>unresolvedStatuses.has(i.status));
-          if(hasUnresolved)return json({ok:false,error:'FLAT_RESTART_UNRESOLVED_INTENTS',
-            detail:'Reconcile UNKNOWN/PARTIAL/PREPARED/SUBMITTING exchange intents before restarting.'},409);
-          const flat1=await readLiveAccount(this.env);
-          // Do not reset ledger while ANY real position (including one we did not open)
-          // exists. This also protects shared accounts and exchange dust.
-          if(flat1.positions.some(p=>Math.abs(p.qty)>1e-10))
+        // FRESH START AFTER STOP/CLOSE ALL:
+        // Historical intents are immutable and archived under a session-specific DO key.
+        // The active ledger becomes empty ONLY if the exchange is confirmed flat,
+        // no resting orders remain, and uncertain writes are older than a quiet period.
+        // Never replay prior source fills or retry an old unknown intent.
+        const historicalIntents=Object.values(ledger.intents);
+        const outstandingStatuses=new Set(['PREPARED','SUBMITTING','UNKNOWN','PARTIAL']);
+        const olderPending=await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange')||{};
+        if(historicalIntents.length||openCoins.length||Object.keys(olderPending).length){
+          const first=await readLiveAccount(this.env);
+          const exchangeFlat=(account:any)=>!account.positions.some((p:any)=>Math.abs(p.qty)>1e-10);
+          if(exchangeFlat(first)){
+            // Never consider a just-submitted UNKNOWN/SUBMITTING write abandoned.
+            const uncertain=historicalIntents.filter(i=>outstandingStatuses.has(i.status));
+            const newestUncertain=Math.max(0,...uncertain.map(i=>i.updatedAt||i.createdAt||0));
+            const quietMs=120000;
+            if(uncertain.length && (!newestUncertain||Date.now()-newestUncertain<quietMs))
+              return json({ok:false,error:'FRESH_START_RECENT_UNRESOLVED_INTENTS',
+                detail:'Recent or undated exchange intents require reconciliation before a fresh start.',
+                unresolved_count:uncertain.length,quiet_period_ms:quietMs},409);
+            const orders=async(user:string)=>{
+              const response=await fetch('https://api.hyperliquid.xyz/info',{
+                method:'POST',headers:{'content-type':'application/json'},
+                body:JSON.stringify({type:'frontendOpenOrders',user})});
+              if(!response.ok)throw Error('FRESH_START_OPEN_ORDERS_HTTP_'+response.status);
+              const rows=await response.json() as any[];
+              if(!Array.isArray(rows))throw Error('FRESH_START_OPEN_ORDERS_INVALID');
+              return rows;
+            };
+            const firstOrders=await orders(first.masterAccount);
+            if(firstOrders.length)return json({ok:false,error:'FRESH_START_OPEN_ORDERS_PRESENT',count:firstOrders.length},409);
+            const second=await readLiveAccount(this.env);
+            if(second.masterAccount!==first.masterAccount||!exchangeFlat(second))
+              return json({ok:false,error:'FRESH_START_EXCHANGE_NOT_FLAT_ON_RECHECK'},409);
+            const secondOrders=await orders(second.masterAccount);
+            if(secondOrders.length)return json({ok:false,error:'FRESH_START_OPEN_ORDERS_PRESENT_ON_RECHECK',count:secondOrders.length},409);
+            // Revalidate ledger under the DO event lock immediately before mutation.
+            const latest=await this.ledger();
+            const ledgerFingerprint=(v:LiveLedger)=>JSON.stringify(v);
+            if(ledgerFingerprint(latest)!==ledgerFingerprint(ledger))
+              return json({ok:false,error:'FRESH_START_LEDGER_CHANGED_DURING_CHECK'},409);
+            const archiveAt=Date.now();
+            const archiveKey='live_copy_v23_archive_'+archiveAt;
+            const priorArchives=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
+            const archiveIndex=[...priorArchives,{at:archiveAt,key:archiveKey,intents:historicalIntents.length,unresolved:uncertain.length}];
+            // Archive first; then replace the active ledger. START remains STOPPED
+            // throughout this transition. In case of a storage failure, the next
+            // START rechecks exchange state before making any live order.
+            await this.state.storage.put(archiveKey,
+              {archivedAt:archiveAt,previousStartedAt:s.startedAt,reason:'NEW_SESSION_EXCHANGE_VERIFIED_FLAT',ledger:latest});
+            await this.state.storage.put('live_copy_v23_archive_index',archiveIndex);
+            await this.state.storage.put('live_copy_v23_ledger',emptyLiveLedger());
+            await this.state.storage.put('live_copy_v23_pending_exchange',{});
+            await this.state.storage.put('live_copy_v23_coin_recovery_queue',{});
+            this.audit(s,'FRESH_START_OLD_LEDGER_ARCHIVED',undefined,
+              `prior_intents=${historicalIntents.length}; unresolved_archived=${uncertain.length}; archive=${archiveKey}`);
+            ledger=emptyLiveLedger();
+            openCoins=[];
+          } else if(openCoins.length && openCoins.some(coin=>!s.coins[coin]||ledger.suspendedCoins[coin])){
             return json({ok:false,error:'OWNED_POSITION_STATE_RECONCILIATION_REQUIRED',
-              detail:'Hyperliquid still has non-flat positions; ledger was not changed.'},409);
-          const oo=await fetch('https://api.hyperliquid.xyz/info',{
-            method:'POST',headers:{'content-type':'application/json'},
-            body:JSON.stringify({type:'frontendOpenOrders',user:flat1.masterAccount})});
-          if(!oo.ok)throw Error('FLAT_RESTART_OPEN_ORDERS_HTTP_'+oo.status);
-          const openOrders=await oo.json() as any[];
-          if(!Array.isArray(openOrders))throw Error('FLAT_RESTART_OPEN_ORDERS_INVALID');
-          if(openOrders.length)return json({ok:false,error:'FLAT_RESTART_OPEN_ORDERS_PRESENT',
-            count:openOrders.length,detail:'Cancel or reconcile resting orders first.'},409);
-          const flat2=await readLiveAccount(this.env);
-          if(flat2.masterAccount!==flat1.masterAccount ||
-             flat2.positions.some(p=>Math.abs(p.qty)>1e-10))
-            return json({ok:false,error:'FLAT_RESTART_SECOND_CHECK_FAILED',
-              detail:'Account identity changed or exchange no longer confirms flat.'},409);
-          // Recheck stored ledger after exchange reads. Do not silently overwrite
-          // an intent or position updated by another path between observations.
-          const latest=await this.ledger();
-          if(Object.values(latest.intents).some(i=>unresolvedStatuses.has(i.status)) ||
-             Object.keys(latest.confirmedByCoin).some(coin=>
-               Math.abs((latest.confirmedByCoin[coin]||0)-(ledger.confirmedByCoin[coin]||0))>1e-9))
-            return json({ok:false,error:'FLAT_RESTART_LEDGER_CHANGED',
-              detail:'Ledger changed during flat verification; retry reconciliation.'},409);
-          for(const coin of openCoins){
-            latest.confirmedByCoin[coin]=0;
-            this.audit(s,'CLOSE_ALL_FLAT_LEDGER_RECONCILED',coin,
-              `prior_qty=${ledger.confirmedByCoin[coin]}; exchange_positions=0; open_orders=0; historical_intents_preserved`);
+              detail:'Exchange positions remain. Cannot start a fresh session or abandon owned exposure.'},409);
           }
-          latest.lastReconciledAt=Date.now();
-          await this.state.storage.put('live_copy_v23_ledger',latest);
-          ledger=latest;
-          openCoins=Object.entries(ledger.confirmedByCoin)
-            .filter(([,q])=>Math.abs(q)>1e-9).map(([coin])=>coin);
-          // The normal no-open-positions START branch below anchors the source
-          // cursor to the latest fill, preventing old fills from reopening trades.
         }
         if(openCoins.length){
           // A LIVE session stopped by a cancelled source fill may be restarted
@@ -1429,6 +1446,14 @@ export class LiveCopyControllerStage7 {
       const precisions=new Map<string,number>(universe!.map(a=>[a.name,a.szDecimals]));
       let processed=0,ignored=0;let failure:any=null;
       for(const row of rows.results||[]){
+        // A delayed D1 insert may have a NEW rowid but an OLD source timestamp.
+        // Fresh sessions must never execute a fill that happened before START.
+        const sourceAt=Number(row.at)<1e11?Number(row.at)*1000:Number(row.at);
+        if(s.startedAt && (!Number.isFinite(sourceAt)||sourceAt<s.startedAt)){
+          ignored++;cursor={session:row.session_id,rowid:row.rowid};
+          await this.state.storage.put('live_copy_v23_d1_cursor',cursor);
+          continue;
+        }
         const isolated=await this.state.storage.get<Record<string,{intentId:string}>>('live_copy_v23_pending_exchange')||{};
         if(isolated[row.coin]){
           // Try to release a resolved per-coin marker BEFORE swallowing a fresh
