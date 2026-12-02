@@ -1,3 +1,4 @@
+// STAGE18 FULL RESET FIX: verified flat exchange + explicit abandonment of old local intents.
 // LIVE COPY REAL-EXECUTION TEST PARAMETERS (independent of MultiCoin virtual ledger).
 const LIVE_COPY_ENTRY_NOTIONAL_USD = 20; // approx $2 initial margin with 10x cross
 const LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD = 60; // approx $6 position margin at 10x, mark-price based
@@ -1270,9 +1271,17 @@ export class LiveCopyControllerStage7 {
     try{
       const ledger=await this.ledger();
       const unresolved=Object.values(ledger.intents).filter(i=>['PREPARED','SUBMITTING','UNKNOWN','PARTIAL'].includes(i.status));
-      if(unresolved.length)return json({ok:false,error:'RESET_UNRESOLVED_EXCHANGE_INTENTS',count:unresolved.length},409);
+      // Old local intents may outlive a closed exchange position. Reset is abandonment
+      // of local history, not a claim that the orders were never executed.
+      const resetQuietMs=5*60_000;
+      const unresolvedDetails=unresolved.map(i=>({id:i.id,coin:i.coin,status:i.status,oid:i.exchangeOid||null,updatedAt:i.updatedAt||i.createdAt||null}));
+      const recentUnresolved=unresolved.filter(i=>{
+        const last=Math.max(Number(i.createdAt)||0,Number(i.updatedAt)||0);
+        return !Number.isFinite(last)||last<=0||Date.now()-last<resetQuietMs;
+      });
       // Fresh exchange verification; do not close/cancel anything automatically.
       for(let pass=0;pass<2;pass++){
+        if(pass===1&&unresolved.length)await new Promise<void>(resolve=>setTimeout(resolve,2000));
         const user=this.env.HYPERLIQUID_MASTER_ACCOUNT?.trim()||'';
         if(!/^0x[0-9a-fA-F]{40}$/.test(user))throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');
         const stateResponse=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'clearinghouseState',user})});
@@ -1286,6 +1295,8 @@ export class LiveCopyControllerStage7 {
         const orders=await r.json();if(!Array.isArray(orders))throw Error('RESET_OPEN_ORDERS_INVALID');
         if(orders.length)return json({ok:false,error:'RESET_EXCHANGE_ORDERS_PRESENT',count:orders.length},409);
       }
+      if(recentUnresolved.length)return json({ok:false,error:'RESET_RECENT_OR_UNDATED_INTENTS',count:recentUnresolved.length,detail:JSON.stringify(unresolvedDetails)},409);
+      if(unresolved.length&&body.abandon_old_intents!==true)return json({ok:false,error:'RESET_UNRESOLVED_EXCHANGE_INTENTS',count:unresolved.length,detail:JSON.stringify(unresolvedDetails)},409);
       const stub=source.getByName?source.getByName('btc-trader-watch-v1'):source.get(source.idFromName('btc-trader-watch-v1'));
       const sourceCheck=await stub.fetch(new Request('https://trader-watch/multi/full-reset-check',{method:'POST',headers:{authorization:`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`}}));
       if(!sourceCheck.ok)return json({ok:false,error:'SOURCE_RESET_PREFLIGHT_FAILED',detail:await sourceCheck.text()},409);
@@ -1306,7 +1317,7 @@ export class LiveCopyControllerStage7 {
       }
       await this.save(fresh());
       await storage.delete('live_copy_v23_reset_incomplete');
-      return json({ok:true,reset:true,mode:'STOPPED',controller_keys_deleted:deleted,source:sourceResult,positions_untouched:true,next_step:'START MULTI WATCH, then START LIVE COPY'});
+      return json({ok:true,reset:true,mode:'STOPPED',controller_keys_deleted:deleted,abandoned_old_intents:unresolved.length,source:sourceResult,positions_untouched:true,next_step:'START MULTI WATCH, then START LIVE COPY'});
     }catch(e){return json({ok:false,error:marked?'FULL_RESET_INCOMPLETE_RETRY_RESET':'FULL_RESET_PREFLIGHT_FAILED',detail:String(e)},503);}
   }
   private async fetchCore(request:Request):Promise<Response>{
@@ -2171,7 +2182,7 @@ export interface LiveDashboardEnv {
 }
 const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hyperliquid LIVE COPY · Stage 18 · Full Reset</title><style>
 :root{color-scheme:dark}body{font:14px system-ui;background:#0e1624;color:#e6edf7;max-width:1250px;margin:auto;padding:18px}section{background:#172539;border:1px solid #31445d;border-radius:13px;padding:16px;margin:14px 0}h1{font-size:24px}small,.muted{color:#a8b7cb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.card{padding:14px;background:#21334b;border-radius:10px}.card b{font-size:23px;display:block;margin-top:7px}button,input{border-radius:9px;padding:11px;border:1px solid #4a5f7a;color:white;background:#254b80}button{cursor:pointer}button:disabled{opacity:.4;cursor:not-allowed}.danger{background:#842e3c}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}table{width:100%;border-collapse:collapse}td,th{padding:10px;text-align:left;border-bottom:1px solid #34465e}th{color:#a8b7cb}#message{white-space:pre-wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}</style></head><body>
-<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · FULL RESET</small></h1><p class="muted">Stage 18 · Реална сесия · Cross 10x · $20 начален номинал · $60 максимум на монета за нова експозиция. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции, ордери или непотвърдени изпълнения.</p>
+<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · FULL RESET</small></h1><p class="muted">Stage 18 · Реална сесия · Cross 10x · $20 начален номинал · $60 максимум на монета за нова експозиция. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции и ордери. Стари непотвърдени записи (над 5 минути) се изчистват само след изрично потвърждение и две актуални проверки на борсата.</p>
 <section><div class="bar"><input id="token" type="password" autocomplete="off" placeholder="LIVE_COPY_ADMIN_TOKEN"><button id="connect">🔗 СВЪРЖИ</button><button id="refresh">↻ REFRESH</button><button id="sync">↻ SYNC NEW FILLS</button><button id="start">▶ START · AUTO SYNC</button><button id="stop">■ STOP</button><button id="full-reset" class="danger" disabled>FULL RESET</button><button id="all" class="danger" disabled title="Изисква STOP и разрешение за реално затваряне">CLOSE ALL · НЕАКТИВНО</button></div><p id="connection" role="status" class="muted">Връзка: НЕСВЪРЗАН</p><p class="muted">Екранът се обновява автоматично през 5 сек, когато е отворен.</p><p id="message" role="status">Въведи администраторския токен и натисни СВЪРЖИ.</p></section>
 <section><h2>LIVE COPY · OVERVIEW <small>Реални данни · текуща сесия</small></h2>
 <div class="cards">
@@ -2238,7 +2249,7 @@ $('full-reset').onclick=async()=>{
  if(!confirm('НЕОБРАТИМО: изтриване на LIVE COPY и MultiCoin историята (D1 + Durable Objects). Спри и двата модула предварително. Продължи?'))return;
  if(prompt('Въведи FULL RESET за окончателно потвърждение')!=='FULL RESET')return;
  resetUiBusy=true;$('full-reset').disabled=true;
- try{const r=await call('full-reset','POST',{confirm:'DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY'});overviewLastFetch=0;await refresh(true);$('message').textContent='FULL RESET: OK. Стартирай MultiCoin Watch, след това LIVE COPY. '+JSON.stringify(r);}
+ try{let r;try{r=await call('full-reset','POST',{confirm:'DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY'});}catch(e){if(!String(e).includes('RESET_UNRESOLVED_EXCHANGE_INTENTS'))throw e;if(!confirm('Има стари непотвърдени записи. Борсата е проверена без отворени позиции и ордери. Изтриването не доказва как са изпълнени старите ордери. Изчисти локалната история? '+String(e)))throw e;r=await call('full-reset','POST',{confirm:'DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY',abandon_old_intents:true});}overviewLastFetch=0;await refresh(true);$('message').textContent='FULL RESET: OK. Стартирай MultiCoin Watch, след това LIVE COPY. '+JSON.stringify(r);}
  catch(e){$('message').textContent='FULL RESET: '+String(e);}
  finally{resetUiBusy=false;$('full-reset').disabled=$('mode').textContent!=='STOPPED';}
 };
