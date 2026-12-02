@@ -1,4 +1,4 @@
-// STAGE18 FULL RESET FIX.: verified flat exchange + explicit abandonment of old local intents.
+// STAGE18 FULL RESET FIX: verified flat exchange + explicit abandonment of old local intents.
 // LIVE COPY REAL-EXECUTION TEST PARAMETERS (independent of MultiCoin virtual ledger).
 const LIVE_COPY_ENTRY_NOTIONAL_USD = 20; // approx $2 initial margin with 10x cross
 const LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD = 60; // approx $6 position margin at 10x, mark-price based
@@ -1388,13 +1388,21 @@ export class LiveCopyControllerStage7 {
         // A confirmed closing order is not always one entire profitable trade.
         // WIN RATE is left undefined until full trade grouping is audited.
         const baseline=await this.state.storage.get<{startedAt:number|null;accountValue:number;source?:string}>('live_copy_v23_overview_baseline');
-        const base=baseline?.source===balances.source && baseline?.startedAt===sessionStart && Number.isFinite(baseline.accountValue) && baseline.accountValue>0
-          ?baseline.accountValue:null;
+        // User-authorized historical reference for this existing session only.
+        const validBaseline=sessionStart!==null && baseline?.startedAt===sessionStart &&
+          Number.isFinite(baseline.accountValue) && baseline.accountValue>0 &&
+          (baseline.source===balances.source||baseline.source==='MANUAL_USER_100');
+        const base=validBaseline?baseline!.accountValue:null;
+        const manual=validBaseline&&baseline?.source==='MANUAL_USER_100';
+        const expectedEquity=base!==null&&complete?base+gross-fees+balances.unrealized:null;
         const equity=balances.equity;
         const data={ok:true,mode:'LIVE_HYPERLIQUID_READ_ONLY',session_started_at:sessionStart,
           captured_at:now,capital_reference_usd:base,session_start_account_value_usd:base,
           equity_usd:equity,roi_pct:base!==null?(equity/base-1)*100:null,
-          roi_note:base===null?'Няма потвърден баланс от момента на START. ROI ще е наличен от следващия нов START.':'ROI е промяна на общия USDC капитал, без корекция за депозити/тегления.',
+          roi_note:base===null?'Няма начална стойност. За текущата сесия използвай КАПИТАЛ $100 или нов START.':manual?'Началният капитал $100 е въведен ръчно от потребителя. ROI е спрямо тази стойност.':'ROI е промяна на общия USDC капитал, без корекция за депозити/тегления.',
+          capital_source:manual?'MANUAL_USER_100':validBaseline?'EXCHANGE_AT_START':null,
+          expected_equity_usd:expectedEquity,equity_difference_usd:expectedEquity!==null?equity-expectedEquity:null,
+          perp_unrealized_usd:balances.unrealized,perp_withdrawable_usd:account.withdrawable,
           free_margin_usd:balances.free,used_margin_usd:balances.used,account_mode:balances.mode,equity_source:balances.source,spot_usdc_total:balances.spotTotal,spot_usdc_hold:balances.spotHold,perp_account_value:account.accountValue,
           open_positions:account.positions.length,
           unrealized_usd:account.positions.reduce((v,p)=>v+(Number(p.unrealized)||0),0),
@@ -1419,6 +1427,13 @@ export class LiveCopyControllerStage7 {
     }
     if(request.method!=='POST')return json({ok:false,error:'NOT_FOUND'},404);
     let body:any={};try{body=await request.json();}catch{return json({ok:false,error:'INVALID_JSON'},400);}
+    if(path==='/capital-100'){
+      if(body.confirm!=='SET_CURRENT_SESSION_CAPITAL_100')return json({ok:false,error:'CONFIRM_CAPITAL_100_REQUIRED'},400);
+      if(!s.startedAt||s.sessionKind!=='LIVE')return json({ok:false,error:'NO_LIVE_SESSION'},409);
+      await this.state.storage.put('live_copy_v23_overview_baseline',{startedAt:s.startedAt,accountValue:100,source:'MANUAL_USER_100',at:Date.now()});
+      this.liveOverviewCache=null;
+      return json({ok:true,capital_reference_usd:100,session_started_at:s.startedAt,source:'MANUAL_USER_100'});
+    }
     if(path==='/stop'){this.liveArmAt=null;await this.state.storage.put('live_copy_v23_stage15_live_arm',null);s.mode='STOPPED';this.audit(s,'STOP');await this.save(s);if(this.state.storage.deleteAlarm)await this.state.storage.deleteAlarm();return json({ok:true,mode:s.mode,positions_untouched:true});}
     if(path==='/start'){this.liveArmAt=null;if(this.liveEnabled()&&body.confirm!=='START_REAL_HYPERLIQUID_COPY')return json({ok:false,error:'EXPLICIT_LIVE_CONFIRMATION_REQUIRED'},409);if(this.liveEnabled()){try{const account=await readLiveAccount(this.env);
           let ledger=await this.ledger();
@@ -2214,7 +2229,7 @@ const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta n
 <section><div class="bar"><input id="token" type="password" autocomplete="off" placeholder="LIVE_COPY_ADMIN_TOKEN"><button id="connect">🔗 СВЪРЖИ</button><button id="logout">ИЗХОД</button> <small>Входът се запазва за 30 дни на това устройство.</small><button id="refresh">↻ REFRESH</button><button id="sync">↻ SYNC NEW FILLS</button><button id="start">▶ START · AUTO SYNC</button><button id="stop">■ STOP</button><button id="full-reset" class="danger" disabled>FULL RESET</button><button id="all" class="danger" disabled title="Изисква STOP и разрешение за реално затваряне">CLOSE ALL · НЕАКТИВНО</button></div><p id="connection" role="status" class="muted">Връзка: НЕСВЪРЗАН</p><p class="muted">Екранът се обновява автоматично през 5 сек, когато е отворен.</p><p id="message" role="status">Въведи администраторския токен и натисни СВЪРЖИ.</p></section>
 <section><h2>LIVE COPY · OVERVIEW <small>Реални данни · текуща сесия</small></h2>
 <div class="cards">
-<div class="card">Капитал при START<b id="ov-capital">—</b></div>
+<div class="card">Капитал при START<b id="ov-capital">—</b><button id="capital-100">КАПИТАЛ $100</button></div>
 <div class="card">EQUITY · Hyperliquid<b id="ov-equity">—</b></div>
 <div class="card">ROI от START<b id="ov-roi">—</b></div>
 <div class="card">Свободен маржин (ориент.)<b id="ov-free">—</b></div>
@@ -2230,7 +2245,15 @@ const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta n
 <div class="card">Обработени сигнали<b id="ov-processed">—</b></div>
 <div class="card">Пропуснати сигнали<b id="ov-skipped">—</b></div>
 <div class="card">COPY ACCURACY<b id="ov-accuracy">—</b></div>
-</div><p id="overview-note" class="muted">Финансовите данни се зареждат отделно от Hyperliquid, до веднъж на 30 секунди. Не включват стари виртуални сесии.</p></section>
+</div><details><summary>Диагностика на EQUITY</summary><div class="cards">
+<div class="card">Spot USDC total<b id="diag-spot">—</b></div>
+<div class="card">Spot USDC hold<b id="diag-hold">—</b></div>
+<div class="card">Perp account value<b id="diag-perp">—</b></div>
+<div class="card">Perp withdrawable<b id="diag-withdrawable">—</b></div>
+<div class="card">Perp нереализиран P/L<b id="diag-unreal">—</b></div>
+<div class="card">Очакван EQUITY от P/L<b id="diag-expected">—</b></div>
+<div class="card">Разлика (EQUITY − очакван)<b id="diag-diff">—</b></div>
+</div><p id="diag-mode" class="muted"></p><p class="muted">Разликата е диагностична: може да включва funding, други сделки, депозити/тегления или особености на баланса. Не е доказателство за грешка.</p></details><p id="overview-note" class="muted">Финансовите данни се зареждат отделно от Hyperliquid, до веднъж на 30 секунди. Не включват стари виртуални сесии.</p></section>
 <section><h2>Състояние</h2><div class="cards"><div class="card">MODE<b id="mode">—</b></div><div class="card">REAL EXECUTION<b id="real">—</b></div><div class="card">TRACKED COINS<b id="coins">—</b></div><div class="card">LEDGER INTENTS<b id="intents">—</b></div><div class="card">PROCESSED FILLS<b id="fills">—</b></div></div></section>
 <section><h2>Проследявани монети · не са потвърдени реални позиции</h2><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Цел трейдър</th><th>Наше потвърдено количество</th><th>Чакащ intent</th><th>Статус</th><th>Действие</th></tr></thead><tbody id="positions"><tr><td colspan="6">Няма данни</td></tr></tbody></table></div><p class="muted">CLOSE на отделна позиция ще се активира едва след реално потвърдено изпълнение и защитена синхронизация с борсата.</p></section>
 <section><h2>Пропуснати сигнали · SKIPPED COINS</h2><p class="muted">Само монети с пропуснат сигнал, последна причина и общ брой пропуски. Данните се пазят отделно от „Последни събития“.</p><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Последна причина</th><th>Тип</th><th>Час</th><th>Брой</th></tr></thead><tbody id="skipped-coins"><tr><td colspan="5">Няма пропуснати сигнали</td></tr></tbody></table></div></section>
@@ -2255,10 +2278,18 @@ async function refreshOverview(force=false){
    win:ovPercent(o.win_rate_pct),processed:ovNumber(o.processed_events),skipped:ovNumber(o.skipped_signals),
    accuracy:ovPercent(o.accuracy_pct)};
   for(const [k,value] of Object.entries(v))$('ov-'+k).textContent=value;
+  const diagnostic={spot:o.spot_usdc_total,hold:o.spot_usdc_hold,perp:o.perp_account_value,withdrawable:o.perp_withdrawable_usd,unreal:o.perp_unrealized_usd,expected:o.expected_equity_usd,diff:o.equity_difference_usd};
+  for(const [k,value] of Object.entries(diagnostic))$('diag-'+k).textContent=ovMoney(value);
+  $('diag-mode').textContent='Режим: '+(o.account_mode||'—')+' · Формула: '+(o.equity_source||'—')+' · Капитал: '+(o.capital_source||'—');
   $('overview-note').textContent=[o.roi_note,o.accounting_note,o.equity_source?'Баланс: '+o.equity_source+' · USDC: '+ovMoney(o.spot_usdc_total)+' · Perp: '+ovMoney(o.perp_account_value):null,'Снимка: '+new Date(o.captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'})].filter(Boolean).join(' | ');
  }catch(e){$('overview-note').textContent='OVERVIEW: '+String(e);}
  finally{overviewBusy=false;}
 }
+$('capital-100').onclick=async()=>{
+ if(!confirm('Задай начален капитал $100 само за текущата LIVE сесия? Не променя реалния баланс.'))return;
+ $('capital-100').disabled=true;
+ try{await call('capital-100','POST',{confirm:'SET_CURRENT_SESSION_CAPITAL_100'});overviewLastFetch=0;await refreshOverview(true);$('message').textContent='Капитал $100 е записан за текущата сесия.';}catch(e){$('message').textContent=String(e);}finally{$('capital-100').disabled=false;}
+};
 let refreshBusy=false,resetUiBusy=false,loggedIn=false;
 async function refresh(silent=false){if(refreshBusy)return;refreshBusy=true;try{const d=await call('status');$('mode').textContent=d.mode||'—';$('real').textContent=d.trading_enabled?'LIVE ACTIVE':(d.auto_execution_configured?'LIVE ARMED':'DRY RUN');$('coins').textContent=(d.coins||[]).length;$('intents').textContent=d.ledger_intents??'—';$('fills').textContent=d.processed_event_ids??'—';$('all').disabled=!(d.manual_close_enabled&&d.mode==='STOPPED');$('full-reset').disabled=resetUiBusy;$('start').disabled=!!d.reset_incomplete;if(d.reset_incomplete)$('connection').textContent='FULL RESET INCOMPLETE · повтори FULL RESET';$('positions').innerHTML=(d.coins||[]).map(p=>'<tr><td>'+esc(p.coin)+'</td><td>'+esc(p.lastWhaleTarget)+'</td><td>'+esc(p.confirmedOwnQty)+'</td><td>'+esc(p.pendingIntentId||'—')+'</td><td>'+esc(p.suspended?'SUSPENDED':'TRACKING')+'</td><td><button class=\"danger\" data-close=\"'+esc(p.coin)+'\" '+(d.manual_close_enabled&&d.mode==='STOPPED'?'':'disabled')+'>CLOSE</button></td></tr>').join('')||'<tr><td colspan="6">Няма проследявани монети</td></tr>';const skipped=Array.isArray(d.skipped_coins)?d.skipped_coins:[];
 $('skipped-coins').innerHTML=skipped.length?skipped.map(x=>'<tr><td><b>'+esc(x.coin)+'</b></td><td>'+esc(x.reason)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(new Date(x.at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}))+'</td><td>'+esc(x.count)+'</td></tr>').join(''):'<tr><td colspan="5">Няма пропуснати сигнали</td></tr>';
@@ -2321,7 +2352,7 @@ export async function serveLiveCopyDashboard(request:Request,env:LiveDashboardEn
  }
  if(!secret||(!bearer&&!(await validSession(request,secret))))return json({ok:false,error:'UNAUTHORIZED'},401);
  if(!bearer&&request.method!=='GET'&&request.headers.get('origin')!==url.origin)return json({ok:false,error:'ORIGIN_REJECTED'},403);
- if(!['status','overview','start','stop','sync','account','close','close-all','full-reset'].includes(action))return json({ok:false,error:'NOT_CONNECTED',detail:'Manual close requires STOP, both server-side flags and explicit confirmation.'},501);
+ if(!['status','overview','capital-100','start','stop','sync','account','close','close-all','full-reset'].includes(action))return json({ok:false,error:'NOT_CONNECTED',detail:'Manual close requires STOP, both server-side flags and explicit confirmation.'},501);
  if((['status','overview'].includes(action)&&request.method!=='GET')||(!['status','overview'].includes(action)&&request.method!=='POST'))return json({ok:false,error:'METHOD_NOT_ALLOWED'},405);
  if(!env.LIVE_COPY_CONTROLLER)return json({ok:false,error:'CONTROLLER_BINDING_MISSING'},503);
  try{const id=env.LIVE_COPY_CONTROLLER.idFromName('live-copy-v23');const stub=env.LIVE_COPY_CONTROLLER.get(id);const upstream=await stub.fetch(new Request('https://live-copy.internal/'+action,{method:request.method,headers:{authorization:`Bearer ${env.LIVE_COPY_ADMIN_TOKEN}`,...(request.method==='POST'?{'content-type':'application/json'}:{})},...(request.method==='POST'?{body:await request.text()}:{})}));return new Response(upstream.body,{status:upstream.status,headers:{'content-type':'application/json','cache-control':'no-store'}});}catch(e){return json({ok:false,error:'CONTROLLER_UNAVAILABLE',detail:String(e)},503);}
