@@ -1,4 +1,4 @@
-// STAGE18 FULL RESET FIX: verified flat exchange + explicit abandonment of old local intents.
+// STAGE18 FULL RESET FIX.: verified flat exchange + explicit abandonment of old local intents.
 // LIVE COPY REAL-EXECUTION TEST PARAMETERS (independent of MultiCoin virtual ledger).
 const LIVE_COPY_ENTRY_NOTIONAL_USD = 20; // approx $2 initial margin with 10x cross
 const LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD = 60; // approx $6 position margin at 10x, mark-price based
