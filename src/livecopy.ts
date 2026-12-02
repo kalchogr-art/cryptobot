@@ -1,10 +1,16 @@
-// STAGE18 SOURCE-.REDUCTION GUARD (2026-11-20): Never increase copy exposure on a source PARTIAL_CLOSE / CLOSE. Preserve desired target and record skipped mismatch.
+// LIVE COPY REAL-EXECUTION TEST PARAMETERS (independent of MultiCoin virtual ledger).
+const LIVE_COPY_ENTRY_NOTIONAL_USD = 20; // approx $2 initial margin with 10x cross
+const LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD = 60; // approx $6 position margin at 10x, mark-price based
+
+// STAGE18 SOURCE-REDUCTION GUARD (2026-11-20): Never increase copy exposure on a source PARTIAL_CLOSE / CLOSE. Preserve desired target and record skipped mismatch.
 // Stage18 reconciliation: per-intent historical OID matching; rate-limited reconciliation; no trade sizing changes.
 // STAGE18 SKIP-RECORD-CLEAR: definitive no-order rejects never become UNKNOWN; terminal IOC partials resolve; dropped source fills are never replayed. Genuine uncertain writes retain exchange reconciliation.
 // STAGE18 FAST COIN RECOVERY: resolved markers checked each 5s, rejected historical orders no longer hold coin forever; skipped live fills retried immediately after verified resolution while fresh. No margin change.
 // STAGE18 COIN RECOVERY PATCH: orphan pending markers cleared; latest skipped source event retried only while fresh after verified exchange reconciliation; shows pending_exchange_coins in /status. No margin change.
 // STAGE18 PARTIAL/REVERSAL PATCH (2026-11-20):
-// - No margin/entry-size increase; still $10.40 notional at cross 10x.
+// - LIVE COPY test sizing: $20 entry at cross 10x; $60 max per-coin notional for new exposure.
+// - No total-position/global margin ceiling. Existing position sizing is preserved.
+// - CPU SAFE optional PRE-LIVE and mirror calculations remain disabled.
 // - Aggregate sub-minimum partials; near-flat (>=75% reduced) can FULL_CLOSE.
 // - Preserve source scale for owned positions after isolated/missed fills.
 // - Complete a recovered reversal even if sign crossed while source was skipped.
@@ -1616,7 +1622,7 @@ export class LiveCopyControllerStage7 {
           `confirmed_qty=${actual}; preserved_scale=${old.scale}; source_before=${whale_before_qty}`);
       }else if(Math.abs(whale_before_qty)>1e-10){
         // No open exchange position: a fresh ADD may act as a new entry.
-        old.scale=(Math.ceil(10.40/price*10**sz_decimals-1e-9)/10**sz_decimals)
+        old.scale=(Math.ceil(LIVE_COPY_ENTRY_NOTIONAL_USD/price*10**sz_decimals-1e-9)/10**sz_decimals)
           /Math.abs(whale_target_qty||whale_before_qty);
         old.anchorTargetQty=whale_before_qty;
       }
@@ -1661,7 +1667,7 @@ export class LiveCopyControllerStage7 {
         return json({ok:false,error:'PRIOR_EPISODE_NOT_CLOSED'},409);
     }
     const entryLot=10**sz_decimals;
-    const initialQty=Math.ceil(10.40/price*entryLot-1e-9)/entryLot;
+    const initialQty=Math.ceil(LIVE_COPY_ENTRY_NOTIONAL_USD/price*entryLot-1e-9)/entryLot;
     const scale=(!old||newEpisode)?initialQty/Math.abs(whale_target_qty):old.scale;
     if(!Number.isFinite(scale)||scale<=0)return json({ok:false,error:'INVALID_SCALE'},400);
     const record:Coin=(old&&!newEpisode)?{...old,lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,lastFillId:fill_id}:{coin,anchorTargetQty:whale_target_qty,scale,confirmedOwnQty:0,pendingIntentId:null,suspended:false,lastFillId:fill_id,lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,episode:(old?.episode||0)+1};
@@ -1749,6 +1755,25 @@ export class LiveCopyControllerStage7 {
       return json({ok:true,ignored:true,reason:'SOURCE_REDUCTION_ADD_BLOCKED',
         proposal:planned.proposal,exchange_order_sent:false,trading_enabled:true});
     }
+    // LIVE COPY per-coin exposure ceiling. No account-wide/global limit is introduced.
+    // Reject only OPEN/ADD intents that would put current exchange-confirmed exposure
+    // above $60 at the fresh mark price. Never block reduce-only closes or reductions.
+    // This guard is BEFORE ledger reservation persistence and BEFORE exchange submission.
+    if(planned.intent && !planned.proposal.reduceOnly &&
+        (planned.proposal.kind==='OPEN'||planned.proposal.kind==='ADD')){
+      const confirmedQty=ledger.confirmedByCoin[coin]||0;
+      const nextQty=confirmedQty+planned.proposal.signedDelta;
+      const nextNotional=Math.abs(nextQty)*markPrice;
+      if(!Number.isFinite(nextNotional)||nextNotional>LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD+1e-8){
+        s.coins[coin]=record;s.seen[id]=Date.now();
+        this.audit(s,'ADD_COIN_NOTIONAL_CAP',coin,
+          `kind=${planned.proposal.kind}; confirmed_notional=${(Math.abs(confirmedQty)*markPrice).toFixed(4)}; proposed_notional=${nextNotional.toFixed(4)}; limit=${LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD}; source_fill=${fill_id}`);
+        await this.save(s);
+        return json({ok:true,ignored:true,reason:'COIN_NOTIONAL_CAP',
+          max_notional_usd:LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD,
+          proposed_notional_usd:nextNotional,exchange_order_sent:false,trading_enabled:true});
+      }
+    }
     // Persist the reservation and in-flight state BEFORE the exchange request.
     await this.state.storage.put('live_copy_v23_ledger',planned.ledger);
     s.coins[coin]=planned.state as Coin;await this.save(s);
@@ -1778,7 +1803,7 @@ export class LiveCopyControllerStage7 {
     if((whaleReversal||ownedDirectionReversal) && old && planned.proposal.kind==='FULL_CLOSE' && settled.outcome==='FILLED'){
       const remaining=settled.ledger.confirmedByCoin[coin]||0;
       if(Math.abs(remaining)<1e-9){
-        const reverseScale=10.40/(Math.abs(whale_target_qty)*markPrice);
+        const reverseScale=LIVE_COPY_ENTRY_NOTIONAL_USD/(Math.abs(whale_target_qty)*markPrice);
         const reverseRecord:Coin={coin,anchorTargetQty:whale_target_qty,scale:reverseScale,
           confirmedOwnQty:remaining,pendingIntentId:null,suspended:false,lastFillId:fill_id,
           lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,episode:(old.episode||0)+1};
@@ -1792,6 +1817,19 @@ export class LiveCopyControllerStage7 {
         catch(e){await this.halt('REVERSAL_OPEN_PLANNING_FAILED:'+String(e).slice(0,120),coin);
           return json({ok:false,error:'REVERSAL_OPEN_PLANNING_FAILED',detail:String(e)},409);}
         if(reversePlanned.intent){
+          // Apply the same $60 cap to the fresh opposite-side REVERSAL entry.
+          // The old position is already confirmed closed; no forced liquidation.
+          const reverseNextQty=(settled.ledger.confirmedByCoin[coin]||0)+reversePlanned.proposal.signedDelta;
+          const reverseNextNotional=Math.abs(reverseNextQty)*markPrice;
+          if(!reversePlanned.proposal.reduceOnly &&
+              (!Number.isFinite(reverseNextNotional)||reverseNextNotional>LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD+1e-8)){
+            s.coins[coin]=reverseRecord;s.seen[id]=Date.now();
+            this.audit(s,'REVERSAL_ENTRY_COIN_CAP',coin,
+              `proposed_notional=${reverseNextNotional.toFixed(4)}; limit=${LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD}`);
+            await this.save(s);
+            return json({ok:true,proposal:planned.proposal,outcome:settled.outcome,
+              reversal_open_blocked:'COIN_NOTIONAL_CAP',exchange_order_sent:true,trading_enabled:true});
+          }
           await this.state.storage.put('live_copy_v23_ledger',reversePlanned.ledger);
           s.coins[coin]=reversePlanned.state as Coin;await this.save(s);
           const reverseSubmitting=beginSubmission(reversePlanned.state,reversePlanned.ledger,reverseId,Date.now());
