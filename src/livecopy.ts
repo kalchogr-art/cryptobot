@@ -1306,8 +1306,58 @@ export class LiveCopyControllerStage7 {
       // Existing owned positions require explicit reconciliation/handling, not a fresh anchor.
       if(this.liveEnabled()){
         const ledger=await this.ledger();
-        const openCoins=Object.entries(ledger.confirmedByCoin)
+        let openCoins=Object.entries(ledger.confirmedByCoin)
           .filter(([,q])=>Math.abs(q)>1e-9).map(([coin])=>coin);
+        // START AFTER CLOSE ALL: A filled manual close can leave stale ledger quantity,
+        // suspended ownership or an absent local coin state. Never trust a UI flat
+        // indication alone: independently confirm an entirely FLAT perp account
+        // twice and zero resting orders, then repair ONLY the confirmed quantity.
+        // Preserve historical intents, fills, source cursor rules and manual-close audit.
+        if(openCoins.length && openCoins.some(coin=>!s.coins[coin]||ledger.suspendedCoins[coin])){
+          const unresolvedStatuses=new Set(['PREPARED','SUBMITTING','UNKNOWN','PARTIAL']);
+          const hasUnresolved=Object.values(ledger.intents).some(i=>unresolvedStatuses.has(i.status));
+          if(hasUnresolved)return json({ok:false,error:'FLAT_RESTART_UNRESOLVED_INTENTS',
+            detail:'Reconcile UNKNOWN/PARTIAL/PREPARED/SUBMITTING exchange intents before restarting.'},409);
+          const flat1=await readLiveAccount(this.env);
+          // Do not reset ledger while ANY real position (including one we did not open)
+          // exists. This also protects shared accounts and exchange dust.
+          if(flat1.positions.some(p=>Math.abs(p.qty)>1e-10))
+            return json({ok:false,error:'OWNED_POSITION_STATE_RECONCILIATION_REQUIRED',
+              detail:'Hyperliquid still has non-flat positions; ledger was not changed.'},409);
+          const oo=await fetch('https://api.hyperliquid.xyz/info',{
+            method:'POST',headers:{'content-type':'application/json'},
+            body:JSON.stringify({type:'frontendOpenOrders',user:flat1.masterAccount})});
+          if(!oo.ok)throw Error('FLAT_RESTART_OPEN_ORDERS_HTTP_'+oo.status);
+          const openOrders=await oo.json() as any[];
+          if(!Array.isArray(openOrders))throw Error('FLAT_RESTART_OPEN_ORDERS_INVALID');
+          if(openOrders.length)return json({ok:false,error:'FLAT_RESTART_OPEN_ORDERS_PRESENT',
+            count:openOrders.length,detail:'Cancel or reconcile resting orders first.'},409);
+          const flat2=await readLiveAccount(this.env);
+          if(flat2.masterAccount!==flat1.masterAccount ||
+             flat2.positions.some(p=>Math.abs(p.qty)>1e-10))
+            return json({ok:false,error:'FLAT_RESTART_SECOND_CHECK_FAILED',
+              detail:'Account identity changed or exchange no longer confirms flat.'},409);
+          // Recheck stored ledger after exchange reads. Do not silently overwrite
+          // an intent or position updated by another path between observations.
+          const latest=await this.ledger();
+          if(Object.values(latest.intents).some(i=>unresolvedStatuses.has(i.status)) ||
+             Object.keys(latest.confirmedByCoin).some(coin=>
+               Math.abs((latest.confirmedByCoin[coin]||0)-(ledger.confirmedByCoin[coin]||0))>1e-9))
+            return json({ok:false,error:'FLAT_RESTART_LEDGER_CHANGED',
+              detail:'Ledger changed during flat verification; retry reconciliation.'},409);
+          for(const coin of openCoins){
+            latest.confirmedByCoin[coin]=0;
+            this.audit(s,'CLOSE_ALL_FLAT_LEDGER_RECONCILED',coin,
+              `prior_qty=${ledger.confirmedByCoin[coin]}; exchange_positions=0; open_orders=0; historical_intents_preserved`);
+          }
+          latest.lastReconciledAt=Date.now();
+          await this.state.storage.put('live_copy_v23_ledger',latest);
+          ledger=latest;
+          openCoins=Object.entries(ledger.confirmedByCoin)
+            .filter(([,q])=>Math.abs(q)>1e-9).map(([coin])=>coin);
+          // The normal no-open-positions START branch below anchors the source
+          // cursor to the latest fill, preventing old fills from reopening trades.
+        }
         if(openCoins.length){
           // A LIVE session stopped by a cancelled source fill may be restarted
           // without abandoning real positions or resetting their execution history.
