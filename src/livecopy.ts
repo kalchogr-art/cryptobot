@@ -2,10 +2,27 @@
 // STAGE18 EXCHANGE RECOVERY: fair oldest-check scheduling, genuine-fill filtering, known-OID terminal reconciliation. No replay.
 // STAGE18: ZEC enabled under the same execution rules as other assets.
 // STAGE18 FULL RESET FIX: verified flat exchange + explicit abandonment of old local intents.
-// LIVE COPY REAL-EXECUTION TEST PARAMETERS (independent of MultiCoin virtual ledger).
-const LIVE_COPY_MIN_ORDER_NOTIONAL_USD = 10; // ADD / REMOVE / reversal accumulation
-const LIVE_COPY_ENTRY_NOTIONAL_USD = 20; // approx $2 initial margin with 10x cross
-const LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD = 60; // approx $6 position margin at 10x, mark-price based
+// ===== LIVE COPY CONFIG — EDIT THESE VALUES ONLY =====
+// OPEN sizing: start with $2 margin, but ALWAYS meet the $10 minimum order notional.
+// Required margin = max($2, $10 / selected coin leverage).
+// Examples: 10x => $20 notional / $2 margin; 5x => $10 / $2; 3x => $10 / $3.34.
+const LIVE_COPY_BASE_ENTRY_MARGIN_USD = 2;
+const LIVE_COPY_PREFERRED_LEVERAGE = 10; // selected leverage = min(10, coin's Hyperliquid maxLeverage)
+const LIVE_COPY_LEVERAGE_MODE = 'cross' as const;
+const LIVE_COPY_MIN_ORDER_NOTIONAL_USD = 10; // OPEN and ADD execution floor
+const LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD = 60; // maximum total copied exposure per coin, not margin
+// ===== END LIVE COPY CONFIG =====
+// For a fresh OPEN, increase margin only when $2 × leverage would be below $10.
+// ADD sizing remains source-scaled and is NOT forced up to this initial-entry amount.
+function liveCopyInitialEntryNotional(selectedLeverage:number):number {
+  if(!Number.isFinite(selectedLeverage)||selectedLeverage<1)
+    throw Error('INVALID_SELECTED_COIN_LEVERAGE');
+  return Math.max(
+    LIVE_COPY_BASE_ENTRY_MARGIN_USD*selectedLeverage,
+    LIVE_COPY_MIN_ORDER_NOTIONAL_USD
+  );
+}
+
 
 // STAGE18 SOURCE-REDUCTION GUARD (2026-11-20): Never increase copy exposure on a source PARTIAL_CLOSE / CLOSE. Preserve desired target and record skipped mismatch.
 // Stage18 reconciliation: per-intent historical OID matching; rate-limited reconciliation; no trade sizing changes.
@@ -396,6 +413,15 @@ async function cachedLiveCopyMeta():Promise<any>{
   }).finally(()=>{liveCopyMetaInFlight=null;});
   return liveCopyMetaInFlight;
 }
+export async function resolveCoinLeverage(coin:string):Promise<{preferredLeverage:number;maxLeverage:number;selectedLeverage:number}>{
+  const meta=await cachedLiveCopyMeta();
+  const asset=(meta?.universe||[]).find((a:any)=>a?.name===coin);
+  const maxLeverage=Number(asset?.maxLeverage);
+  if(!Number.isFinite(maxLeverage)||maxLeverage<1)
+    throw Error(`COIN_MAX_LEVERAGE_UNAVAILABLE:${coin}`);
+  return {preferredLeverage:LIVE_COPY_PREFERRED_LEVERAGE,maxLeverage,
+    selectedLeverage:Math.min(LIVE_COPY_PREFERRED_LEVERAGE,maxLeverage)};
+}
 export async function readLiveAccount(env: LiveCopyEnv) {
   const master = env.HYPERLIQUID_MASTER_ACCOUNT?.trim() || '';
   if (!validAddress(master)) throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');
@@ -444,15 +470,15 @@ export async function executeLiveIoc(env: LiveCopyEnv, intent: LiveOrderIntent, 
   // Do not change leverage for reduce-only orders (closing should remain possible).
   if (!intent.reduceOnly) {
     if (env.LIVE_COPY_LEVERAGE_VERIFIED !== 'true') return {...base,status:'REJECTED'};
-    if (env.LIVE_COPY_LEVERAGE_MODE !== 'cross') return {...base,status:'REJECTED'};
-    if (asset.maxLeverage < 10) return {...base,status:'REJECTED'};
-    if (pos && (Number(pos.leverage?.value) !== 10 || pos.leverage?.type !== 'cross'))
-      return {...base,status:'REJECTED'};
+    if (env.LIVE_COPY_LEVERAGE_MODE !== LIVE_COPY_LEVERAGE_MODE) return {...base,status:'REJECTED'};
+    const coinMaxLeverage=Number(asset.maxLeverage);
+    if (!Number.isFinite(coinMaxLeverage)||coinMaxLeverage<1) return {...base,status:'REJECTED',raw:'COIN_MAX_LEVERAGE_UNAVAILABLE'};
+    const selectedLeverage=Math.min(LIVE_COPY_PREFERRED_LEVERAGE,coinMaxLeverage);
+    // Configure the lower of our preferred leverage and the exchange max for this coin.
     // Exchange confirms this action before any opening/add order is submitted.
-    // Failure or ambiguous response => fail closed, never submit the order.
     let leverageResponse:any;
     try {
-      leverageResponse = await sendAction({type:'updateLeverage',asset:asset.assetId,isCross:true,leverage:10},key as `0x${string}`,master);
+      leverageResponse = await sendAction({type:'updateLeverage',asset:asset.assetId,isCross:LIVE_COPY_LEVERAGE_MODE==='cross',leverage:selectedLeverage},key as `0x${string}`,master);
     } catch (error) {
       return {...base,status:'REJECTED',raw:String(error)};
     }
@@ -864,6 +890,7 @@ namespace M_live_copy_controller_v2_3_stage15 {
   const emptyLiveLedger = M_live_copy_ledger_v2_3.emptyLiveLedger;
   type LiveLedger = M_live_copy_ledger_v2_3.LiveLedger;
   const readLiveAccount = M_live_copy_execution_v2_3.readLiveAccount;
+  const resolveCoinLeverage = M_live_copy_execution_v2_3.resolveCoinLeverage;
   const executeLiveIoc = M_live_copy_execution_v2_3.executeLiveIoc;
   type LiveCopyEnv = M_live_copy_execution_v2_3.LiveCopyEnv;
   const closeOwnedPosition = M_live_copy_manual_close_v2_3_stage12.closeOwnedPosition;
@@ -2161,7 +2188,12 @@ export class LiveCopyControllerStage7 {
           `confirmed_qty=${actual}; preserved_scale=${old.scale}; source_before=${whale_before_qty}`);
       }else if(Math.abs(whale_before_qty)>1e-10&&!old.reversalAccumulating){
         // No open exchange position: a fresh ADD may act as a new entry.
-        old.scale=(Math.ceil(LIVE_COPY_ENTRY_NOTIONAL_USD/price*10**sz_decimals-1e-9)/10**sz_decimals)
+        // Base entry is $2 margin multiplied by this coin's selected leverage.
+        let entryLeverage;
+        try{entryLeverage=await resolveCoinLeverage(coin);}
+        catch(e){return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:String(e)},503);}
+        const entryNotional=liveCopyInitialEntryNotional(entryLeverage.selectedLeverage);
+        old.scale=(Math.ceil(entryNotional/price*10**sz_decimals-1e-9)/10**sz_decimals)
           /Math.abs(whale_target_qty||whale_before_qty);
         old.anchorTargetQty=whale_before_qty;
       }
@@ -2210,7 +2242,14 @@ export class LiveCopyControllerStage7 {
         return json({ok:false,error:'PRIOR_EPISODE_NOT_CLOSED'},409);
     }
     const entryLot=10**sz_decimals;
-    const initialQty=Math.ceil(LIVE_COPY_ENTRY_NOTIONAL_USD/price*entryLot-1e-9)/entryLot;
+    let initialQty=0;
+    if(!old||newEpisode){
+      let entryLeverage;
+      try{entryLeverage=await resolveCoinLeverage(coin);}
+      catch(e){return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:String(e)},503);}
+      const entryNotional=liveCopyInitialEntryNotional(entryLeverage.selectedLeverage);
+      initialQty=Math.ceil(entryNotional/price*entryLot-1e-9)/entryLot;
+    }
     const scale=(!old||newEpisode)?initialQty/Math.abs(whale_target_qty):old.scale;
     if(!Number.isFinite(scale)||scale<=0)return json({ok:false,error:'INVALID_SCALE'},400);
     const record:Coin=(old&&!newEpisode)?{...old,lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,lastFillId:fill_id}:{coin,anchorTargetQty:whale_target_qty,scale,confirmedOwnQty:0,pendingIntentId:null,suspended:false,lastFillId:fill_id,lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,episode:(old?.episode||0)+1};
@@ -2289,25 +2328,50 @@ export class LiveCopyControllerStage7 {
       return json({ok:true,ignored:true,reason:'SOURCE_REDUCTION_ADD_BLOCKED',
         proposal:planned.proposal,exchange_order_sent:false,trading_enabled:true});
     }
-    // LIVE COPY per-coin exposure ceiling. No account-wide/global limit is introduced.
-    // Reject only OPEN/ADD intents that would put current exchange-confirmed exposure
-    // above $60 at the fresh mark price. Never block reduce-only closes or reductions.
-    // This guard is BEFORE ledger reservation persistence and BEFORE exchange submission.
+    // LIVE COPY per-coin exposure ceiling. Clip OPEN/ADD to the remaining room
+    // instead of rejecting the whole source increase. Reductions are handled above
+    // and are never limited by this cap.
     if(planned.intent && !planned.proposal.reduceOnly &&
         (planned.proposal.kind==='OPEN'||planned.proposal.kind==='ADD')){
       const confirmedQty=ledger.confirmedByCoin[coin]||0;
-      const nextQty=confirmedQty+planned.proposal.signedDelta;
-      const nextNotional=Math.abs(nextQty)*markPrice;
-      if(!Number.isFinite(nextNotional)||nextNotional>LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD+1e-8){
+      const requestedQty=Math.abs(planned.proposal.signedDelta);
+      const direction=Math.sign(planned.proposal.signedDelta);
+      const currentNotional=Math.abs(confirmedQty)*markPrice;
+      const sameDirection=confirmedQty===0||Math.sign(confirmedQty)===direction;
+      const remainingNotional=LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD-currentNotional;
+      const lot=10**sz_decimals;
+      const allowedQty=sameDirection&&remainingNotional>0
+        ? Math.floor((Math.min(requestedQty,remainingNotional/markPrice)+1e-12)*lot)/lot
+        : 0;
+      const allowedNotional=allowedQty*markPrice;
+      const nextNotional=Math.abs(confirmedQty+direction*allowedQty)*markPrice;
+      if(!Number.isFinite(nextNotional)||!sameDirection||allowedQty<=0||
+          allowedNotional+1e-8<LIVE_COPY_MIN_ORDER_NOTIONAL_USD){
         s.coins[coin]=record;s.seen[id]=Date.now();
         this.audit(s,'ADD_COIN_NOTIONAL_CAP',coin,
-          `kind=${planned.proposal.kind}; confirmed_notional=${(Math.abs(confirmedQty)*markPrice).toFixed(4)}; proposed_notional=${nextNotional.toFixed(4)}; limit=${LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD}; source_fill=${fill_id}`);
+          `kind=${planned.proposal.kind}; confirmed_notional=${currentNotional.toFixed(4)}; requested_add=${(requestedQty*markPrice).toFixed(4)}; remaining_cap=${Math.max(0,remainingNotional).toFixed(4)}; executable_add=${allowedNotional.toFixed(4)}; limit=${LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD}; source_fill=${fill_id}`);
         await this.save(s);
-        return json({ok:true,ignored:true,reason:'COIN_NOTIONAL_CAP',
+        return json({ok:true,ignored:true,reason:'COIN_NOTIONAL_CAP_REMAINDER_BELOW_MINIMUM',
           max_notional_usd:LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD,
-          proposed_notional_usd:nextNotional,exchange_order_sent:false,trading_enabled:true});
+          remaining_notional_usd:Math.max(0,remainingNotional),
+          executable_add_notional_usd:allowedNotional,exchange_order_sent:false,trading_enabled:true});
+      }
+      if(allowedQty+1e-12<requestedQty){
+        // Keep the source target/scale unchanged, but reserve only the clipped,
+        // exchange-valid quantity. Settlement still records only the real fill.
+        planned.proposal={...planned.proposal,
+          signedDelta:direction*allowedQty,quantity:allowedQty,
+          pendingNotional:allowedNotional,reason:'CLIPPED_TO_PER_COIN_MAX'};
+        planned.intent={...planned.intent,requestedQty:allowedQty};
+        const oldIntent=planned.ledger.intents[intentId];
+        planned.ledger={...planned.ledger,intents:{
+          ...planned.ledger.intents,[intentId]:{...oldIntent,requestedQty:allowedQty}
+        }};
+        this.audit(s,'ADD_COIN_NOTIONAL_CAPPED',coin,
+          `kind=${planned.proposal.kind}; confirmed_notional=${currentNotional.toFixed(4)}; requested_add=${(requestedQty*markPrice).toFixed(4)}; submitted_add=${allowedNotional.toFixed(4)}; resulting_notional=${nextNotional.toFixed(4)}; limit=${LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD}; source_fill=${fill_id}`);
       }
     }
+
     // Persist the reservation and in-flight state BEFORE the exchange request.
     await this.state.storage.put('live_copy_v23_ledger',planned.ledger);
     s.coins[coin]=planned.state as Coin;await this.save(s);
