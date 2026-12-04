@@ -3,16 +3,16 @@
 // STAGE18: ZEC enabled under the same execution rules as other assets.
 // STAGE18 FULL RESET FIX: verified flat exchange + explicit abandonment of old local intents.
 // ===== LIVE COPY CONFIG — EDIT THESE VALUES ONLY =====
-// OPEN sizing: start with $2 margin, but ALWAYS meet the $10 minimum order notional.
-// Required margin = max($2, $10 / selected coin leverage).
-// Examples: 10x => $20 notional / $2 margin; 5x => $10 / $2; 3x => $10 / $3.34.
+// OPEN sizing: start with $2 margin, but ALWAYS meet the $10.40 minimum order notional.
+// Required margin = max($2, $10.40 / selected coin leverage).
+// Examples: 10x => $20 notional / $2 margin; 5x => $10.40 / $2.08; 3x => $10.40 / $3.47.
 const LIVE_COPY_BASE_ENTRY_MARGIN_USD = 2;
 const LIVE_COPY_PREFERRED_LEVERAGE = 10; // selected leverage = min(10, coin's Hyperliquid maxLeverage)
 const LIVE_COPY_LEVERAGE_MODE = 'cross' as const;
-const LIVE_COPY_MIN_ORDER_NOTIONAL_USD = 10; // OPEN and ADD execution floor
+const LIVE_COPY_MIN_ORDER_NOTIONAL_USD = 10.40; // OPEN and ADD execution floor
 const LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD = 60; // maximum total copied exposure per coin, not margin
 // ===== END LIVE COPY CONFIG =====
-// For a fresh OPEN, increase margin only when $2 × leverage would be below $10.
+// For a fresh OPEN, increase margin only when $2 × leverage would be below $10.40.
 // ADD sizing remains source-scaled and is NOT forced up to this initial-entry amount.
 function liveCopyInitialEntryNotional(selectedLeverage:number):number {
   if(!Number.isFinite(selectedLeverage)||selectedLeverage<1)
