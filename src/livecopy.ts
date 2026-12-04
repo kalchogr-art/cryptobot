@@ -982,6 +982,109 @@ export class LiveCopyControllerStage7 {
     if(!Number.isFinite(available))throw Error('ENTRY_MARGIN_UNAVAILABLE');
     return {required,available};
   }
+  // Lifetime accounting is deliberately separate from order execution, the current
+  // session baseline and the copy ledger. No account keys are sent to the browser.
+  private lifetimeAccountingBusy=false;
+  private lifetimeDb(){const db:any=this.env.DB;if(!db)throw Error('ACCOUNTING_D1_BINDING_MISSING');return db;}
+  private async lifetimeEnsure(){const db=this.lifetimeDb();await db.prepare(`CREATE TABLE IF NOT EXISTS live_copy_lifetime_accounting_v1 (wallet TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, report_json TEXT NOT NULL)`).run();return db;}
+  private lifetimeWallet(){const user=(this.env.HYPERLIQUID_MASTER_ACCOUNT||'').trim().toLowerCase();if(!/^0x[0-9a-f]{40}$/.test(user))throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');return user;}
+  private async lifetimeSaved(){const db=await this.lifetimeEnsure();const row=await db.prepare('SELECT report_json FROM live_copy_lifetime_accounting_v1 WHERE wallet=?').bind(this.lifetimeWallet()).first();return row?JSON.parse(row.report_json):null;}
+  private async lifetimeSuggestion(s:Snapshot){
+    const index=await this.state.storage.get<Array<{at:number;key:string}>>('live_copy_v23_archive_index')||[];
+    let candidate=s.startedAt||null;
+    if(index.length){const earliest=index.reduce((a,b)=>a.at<b.at?a:b);const archived=await this.state.storage.get<{previousStartedAt?:number}>(earliest.key);if(archived?.previousStartedAt)candidate=candidate?Math.min(candidate,archived.previousStartedAt):archived.previousStartedAt;}
+    return candidate;
+  }
+  private async lifetimeRebuild(body:any){
+    const start=Number(body.start_ms),initialUnreal=Number(body.initial_unrealized_usd);
+    if(body.confirm!=='REBUILD_ACCOUNTING_FROM_CONFIRMED_START'||!Number.isSafeInteger(start)||start<1577836800000||start>=Date.now()||body.initial_unrealized_usd===null||body.initial_unrealized_usd===''||!Number.isFinite(initialUnreal)||typeof body.initial_flat!=='boolean'||(body.initial_flat&&initialUnreal!==0))throw Error('CONFIRM_ORIGINAL_START_AND_INITIAL_UPNL');
+    const db=await this.lifetimeEnsure(),user=this.lifetimeWallet();
+    const prior=await this.lifetimeSaved();
+    if(prior&&(prior.start_ms!==start||prior.initial_unrealized_usd!==initialUnreal||prior.initial_flat!==body.initial_flat)&&body.replace_baseline!==true)throw Error('ACCOUNTING_BASELINE_ALREADY_SAVED_CONFIRM_CHANGE');
+    const end=Date.now();let requests=0;const warnings:string[]=[];
+    const info=async(type:string,extra:any={})=>{if(++requests>40)throw Error('ACCOUNTING_REQUEST_BUDGET_EXCEEDED');const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user,...extra})});if(!r.ok)throw Error('ACCOUNTING_'+type+'_HTTP_'+r.status);return await r.json();};
+    const num=(v:any,label:string)=>{if(v===null||v===undefined||v===''||!Number.isFinite(Number(v)))throw Error('INVALID_ACCOUNTING_NUMBER:'+label);return Number(v);};
+    // Inclusive time ranges split into disjoint windows; no lost fills at a page boundary.
+    // At 500 returned rows assume a possible cap even for endpoints allowing 2000.
+    const history=async(type:string,from:number,to:number):Promise<any[]>=>{
+      const a=await info(type,{startTime:from,endTime:to,...(type==='userFillsByTime'?{aggregateByTime:false}:{})});
+      if(!Array.isArray(a)||a.some(x=>!Number.isSafeInteger(Number(x.time))||Number(x.time)<from||Number(x.time)>to))throw Error('INVALID_ACCOUNTING_HISTORY:'+type);
+      if(a.length<500)return a;
+      if(from===to)throw Error('ACCOUNTING_SAME_TIMESTAMP_LIMIT:'+type);
+      const mid=Math.floor((from+to)/2);return [...await history(type,from,mid),...await history(type,mid+1,to)];
+    };
+    const raw=await history('userFillsByTime',start,end);
+    // Check retention independently: a full 10k window cannot prove the original start.
+    if(raw.length>=10000)warnings.push('FILL_RETENTION_LIMIT_POSSIBLE');
+    const fundingRows=await history('userFunding',start,end);
+    const cashRows=await history('userNonFundingLedgerUpdates',start,end);
+    const portfolio=await info('portfolio');
+    if(!Array.isArray(portfolio))throw Error('INVALID_ACCOUNTING_PORTFOLIO');
+    const account=await readLiveAccount(this.env),balances=await this.overviewBalances(account),captured=Date.now();
+    const tail=await info('userFillsByTime',{startTime:end+1,endTime:captured,aggregateByTime:false});
+    const fundingTail=await info('userFunding',{startTime:end+1,endTime:captured});
+    const cashTail=await info('userNonFundingLedgerUpdates',{startTime:end+1,endTime:captured});
+    if(!Array.isArray(tail)||!Array.isArray(fundingTail)||!Array.isArray(cashTail))throw Error('ACCOUNTING_TAIL_INVALID');
+    if(tail.length||fundingTail.length||cashTail.length)warnings.push('ACCOUNT_CHANGED_DURING_SNAPSHOT_RETRY');
+    const knownCoins=new Set(account.assetMeta.map((a:any)=>a.coin));
+    const fills=new Map<string,any>();
+    for(const f of raw){if(f.tid===undefined||f.tid===null)throw Error('ACCOUNTING_FILL_ID_MISSING');const key=String(f.coin)+':'+String(f.tid);if(fills.has(key)&&JSON.stringify(fills.get(key))!==JSON.stringify(f))warnings.push('CONFLICTING_FILL_ID');fills.set(key,f);}
+    let gross=0,fees=0,turnover=0,funding=0,externalFlow=0,withdrawalFees=0;
+    let wins=0,losses=0,breakeven=0;const closeOids=new Set<string>();
+    const byCoin=new Map<string,{qty:number;net:number;eligible:boolean;gross:number;fees:number;turnover:number;funding:number;fills:number}>();
+    const nonUsdcFees:Record<string,number>={};const unsupportedCash:Record<string,number>={};
+    const sorted=[...fills.values()].sort((a,b)=>Number(a.time)-Number(b.time)||Number(a.tid)-Number(b.tid));
+    for(const f of sorted){
+      const coin=String(f.coin);if(!knownCoins.has(coin)){warnings.push('NON_DEFAULT_PERP_OR_SPOT_FILL:'+coin);continue;}
+      const q=num(f.sz,'size'),px=num(f.px,'price'),pnl=num(f.closedPnl,'closedPnl'),fee=num(f.fee,'fee'),before=num(f.startPosition,'startPosition');
+      if(q<=0||px<=0||!['A','B'].includes(f.side))throw Error('INVALID_ACCOUNTING_FILL');
+      const feeToken=String(f.feeToken||'USDC');if(feeToken!=='USDC'){nonUsdcFees[feeToken]=(nonUsdcFees[feeToken]||0)+fee;warnings.push('NON_USDC_FEE:'+feeToken);}
+      const usdFee=feeToken==='USDC'?fee:0;const delta=f.side==='B'?q:-q;const after=before+delta;const epsilon=1e-8;
+      const pos=byCoin.get(coin)||{qty:before,net:0,eligible:Math.abs(before)<epsilon,gross:0,fees:0,turnover:0,funding:0,fills:0};
+      if(!byCoin.has(coin)&&body.initial_flat&&Math.abs(before)>epsilon)warnings.push('MISSING_INITIAL_FILLS:'+coin);
+      if(Math.abs(pos.qty-before)>epsilon*Math.max(1,Math.abs(before))) {warnings.push('FILL_POSITION_GAP:'+coin);pos.net=0;pos.eligible=false;}
+      const reduced=before*delta<0?Math.min(Math.abs(before),q):0;const reversed=reduced>0&&Math.abs(after)>epsilon&&Math.sign(after)!==Math.sign(before);
+      if(reduced>0&&f.oid!==undefined)closeOids.add(String(f.oid));
+      if(Math.abs(before)<epsilon){pos.net=0;pos.eligible=true;}
+      const exitFee=reversed?usdFee*reduced/q:usdFee;pos.net+=pnl-exitFee;
+      if(reduced>0&&(Math.abs(after)<epsilon||reversed)){
+        if(pos.eligible&&feeToken==='USDC'){if(pos.net>1e-8)wins++;else if(pos.net< -1e-8)losses++;else breakeven++;}
+        pos.net=reversed?-(usdFee-exitFee):0;pos.eligible=true;
+      }
+      pos.qty=Math.abs(after)<epsilon?0:after;pos.gross+=pnl;pos.fees+=usdFee;pos.turnover+=px*q;pos.fills++;
+      byCoin.set(coin,pos);gross+=pnl;fees+=usdFee;turnover+=px*q;
+    }
+    for(const r of fundingRows){const d=r.delta;if(d?.type!=='funding'||!knownCoins.has(String(d.coin))){warnings.push('UNSUPPORTED_FUNDING_RECORD');continue;}const value=num(d.usdc,'funding');funding+=value;const p=byCoin.get(d.coin)||{qty:0,net:0,eligible:false,gross:0,fees:0,turnover:0,funding:0,fills:0};p.funding+=value;byCoin.set(d.coin,p);}
+    // Only classify unambiguous external USDC deposits/withdrawals. Unknown transfers,
+    // vault/spot/staking activity, etc. must be reviewed rather than guessed.
+    for(const r of cashRows){const d=r.delta||{},type=String(d.type||'unknown');
+      if(type==='deposit'){externalFlow+=Math.abs(num(d.usdc,'deposit'));}
+      else if(type==='withdraw'){externalFlow-=Math.abs(num(d.usdc,'withdraw'));withdrawalFees+=Math.abs(num(d.fee??0,'withdraw_fee'));}
+      else {unsupportedCash[type]=(unsupportedCash[type]||0)+1;warnings.push('UNCLASSIFIED_LEDGER_UPDATE:'+type);}
+    }
+    const livePositions=new Map<string,number>(account.positions.map((p:any)=>[String(p.coin),Number(p.qty)] as [string,number]));
+    for(const [coin,p] of byCoin){if(Math.abs(p.qty-(livePositions.get(coin)||0))>1e-8*Math.max(1,Math.abs(p.qty)))warnings.push('CURRENT_POSITION_MISMATCH:'+coin);}
+    for(const [coin,qty] of livePositions){if(!byCoin.has(coin)&&Math.abs(qty)>1e-8)warnings.push('OPEN_POSITION_WITHOUT_FILLS:'+coin);}
+    // Portfolio points are only approximate reference points; never force them to match.
+    const series=portfolio.find((p:any)=>Array.isArray(p)&&p[0]==='allTime')?.[1];
+    const points=Array.isArray(series?.accountValueHistory)?series.accountValueHistory.filter((x:any)=>Array.isArray(x)&&Number.isFinite(Number(x[0]))&&Number.isFinite(Number(x[1]))):[];
+    const nearest=points.length?points.reduce((a:any,b:any)=>Math.abs(Number(a[0])-start)<Math.abs(Number(b[0])-start)?a:b):null;
+    const pnl=gross-fees+funding-withdrawalFees+balances.unrealized-initialUnreal;
+    const expected=100+externalFlow+pnl,diff=balances.equity-expected;
+    if(Math.abs(diff)>0.05)warnings.push('EQUITY_RECONCILIATION_DIFFERENCE');
+    const issues=[...new Set(warnings)],verified=issues.length===0;
+    const result={version:1,start_ms:start,captured_at:captured,history_end_ms:end,capital_reference_usd:100,initial_flat:body.initial_flat,initial_unrealized_usd:initialUnreal,
+      scope:'WHOLE_ACCOUNT_DEFAULT_USDC_PERPS_NOT_COPY_ONLY',equity_usd:balances.equity,unadjusted_equity_roi_pct:balances.equity-100,realized_gross_usd:gross,fees_usd:fees,realized_net_usd:gross-fees,funding_usd:funding,withdrawal_fees_usd:withdrawalFees,external_net_flow_usd:externalFlow,unrealized_usd:balances.unrealized,turnover_usd:turnover,fill_count:fills.size,closing_orders:closeOids.size,
+      open_positions:account.positions.length,expected_equity_usd:expected,equity_difference_usd:diff,calculated_pnl_usd:pnl,roi_by_fills_pct:verified?pnl:null,roi_by_equity_pct:verified?balances.equity-100-externalFlow:null,
+      complete_positions_win_rate_pct:verified&&body.initial_flat&&wins+losses+breakeven>0?wins/(wins+losses+breakeven)*100:null,closed_position_wins:wins,closed_position_losses:losses,closed_position_breakeven:breakeven,win_rate_definition:'Fully closed flat-to-flat position episodes; net trading P/L after execution fees, excluding funding; reversals split at zero.',
+      verification:verified?'RECONCILED_WITHIN_0.05_USD':'REVIEW_REQUIRED',warnings:issues,history_proven_complete:false,history_note:'Exchange retention and confirmed start determine coverage; reconciliation is not independent proof of complete history.',non_usdc_fees:nonUsdcFees,unclassified_ledger_updates:unsupportedCash,
+      cash_movements:cashRows.slice(0,100).map((r:any)=>({time:r.time,delta:r.delta})),cash_movement_count:cashRows.length,funding_record_count:fundingRows.length,portfolio_nearest_start:nearest?{time:Number(nearest[0]),equity:Number(nearest[1])}:null,
+      coins:[...byCoin].map(([coin,p])=>({coin,...p,live_qty:livePositions.get(coin)||0})),requests};
+    // An unsuccessful transport attempt never overwrites the last saved report.
+    await db.prepare('INSERT INTO live_copy_lifetime_accounting_v1(wallet,updated_at,report_json) VALUES(?,?,?) ON CONFLICT(wallet) DO UPDATE SET updated_at=excluded.updated_at,report_json=excluded.report_json').bind(user,captured,JSON.stringify(result)).run();
+    return result;
+  }
+
   private liveOverviewCache:{at:number;sessionStart:number|null;data:any}|null=null;
   // A bad source signal is not an exchange-order failure. Drop its local copy
   // history only when no confirmed exchange exposure or unresolved order exists.
@@ -1643,7 +1746,7 @@ export class LiveCopyControllerStage7 {
       this.resetRunning=true;
       try{return await this.fullReset(request);}finally{this.resetRunning=false;}
     }
-    const mutation=request.method==='POST';
+    const mutation=request.method==='POST'&&path!=='/accounting-rebuild';
     if(mutation&&this.mutationRunning)return json({ok:false,error:'MUTATION_BUSY'},409);
     if(mutation)this.mutationRunning=true;
     this.activeOperations++;
@@ -1718,6 +1821,14 @@ export class LiveCopyControllerStage7 {
     const path=new URL(request.url).pathname;
     const s=await this.load();
     await this.restoreLiveArm(s);
+    if(request.method==='GET'&&path==='/accounting-history'){
+      try{return json({ok:true,report:await this.lifetimeSaved(),suggested_start_ms:await this.lifetimeSuggestion(s)});}catch(e){return json({ok:false,error:'ACCOUNTING_READ_FAILED',detail:String(e)},503);}
+    }
+    if(request.method==='POST'&&path==='/accounting-rebuild'){
+      if(this.lifetimeAccountingBusy)return json({ok:false,error:'ACCOUNTING_BUSY'},409);
+      this.lifetimeAccountingBusy=true;
+      try{return json({ok:true,report:await this.lifetimeRebuild(await request.json())});}catch(e){return json({ok:false,error:'ACCOUNTING_REBUILD_FAILED',detail:String(e)},503);}finally{this.lifetimeAccountingBusy=false;}
+    }
     if(request.method==='GET'&&path==='/overview'){
       // Strict read-only overview, cached for 30 s; no new trading or D1 activity.
       const now=Date.now(),sessionStart=s.startedAt||null;
@@ -1791,7 +1902,7 @@ export class LiveCopyControllerStage7 {
         return json(data);
       }catch(e){return json({ok:false,error:'LIVE_OVERVIEW_READ_FAILED',detail:String(e)},503);}
     }
-    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_PROPORTIONAL_REDUCE_DYNAMIC_REVERSAL',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_LIFETIME_ACCOUNTING',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -2577,6 +2688,10 @@ const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta n
 :root{color-scheme:dark}body{font:14px system-ui;background:#0e1624;color:#e6edf7;max-width:1250px;margin:auto;padding:18px}section{background:#172539;border:1px solid #31445d;border-radius:13px;padding:16px;margin:14px 0}h1{font-size:24px}small,.muted{color:#a8b7cb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.card{padding:14px;background:#21334b;border-radius:10px}.card b{font-size:23px;display:block;margin-top:7px}button,input{border-radius:9px;padding:11px;border:1px solid #4a5f7a;color:white;background:#254b80}button{cursor:pointer}button:disabled{opacity:.4;cursor:not-allowed}.danger{background:#842e3c}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}table{width:100%;border-collapse:collapse}td,th{padding:10px;text-align:left;border-bottom:1px solid #34465e}th{color:#a8b7cb}#message{white-space:pre-wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}</style></head><body>
 <h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · MARKET CLOSE</small></h1><p class="muted">Stage 18 · Реална сесия · Cross 10x · $20 чисто нов вход · $10 ADD/REMOVE/REVERSAL · $60 максимум на монета. REVERSAL затваря старата позиция с MARKET CLOSE и изчаква потвърдено нулево количество преди ново натрупване. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции и ордери. Стари непотвърдени записи (над 5 минути) се изчистват само след изрично потвърждение и две актуални проверки на борсата.</p>
 <section><div class="bar"><input id="token" type="password" autocomplete="off" placeholder="LIVE_COPY_ADMIN_TOKEN"><button id="connect">🔗 СВЪРЖИ</button><button id="logout">ИЗХОД</button> <small>Входът се запазва за 30 дни на това устройство.</small><button id="refresh">↻ REFRESH</button><button id="sync">↻ SYNC NEW FILLS</button><button id="start">▶ START · AUTO SYNC</button><button id="stop">■ STOP</button><button id="full-reset" class="danger" disabled>FULL RESET</button><button id="all" class="danger" disabled title="Изисква STOP и разрешение за реално затваряне">CLOSE ALL · НЕАКТИВНО</button></div><p id="connection" role="status" class="muted">Връзка: НЕСВЪРЗАН</p><p class="muted">Екранът се обновява автоматично през 5 сек, когато е отворен.</p><p id="message" role="status">Въведи администраторския токен и натисни СВЪРЖИ.</p></section>
+<section><h2>РЕАЛЕН АКАУНТ · ОТ НАЧАЛОТО <small>Фиксиран капитал $100 · независим от START/STOP</small></h2>
+<p class="muted">Потвърди точната дата и час на първоначалното стартиране с $100 (локално време на устройството). Предложената дата от запазена сесия може да не е първата. Не променя позиции или търговия.</p>
+<div class="bar"><label>Начало <input id="accounting-start" type="datetime-local" step="0.001"></label><label>Начален нереализиран P/L USD <input id="accounting-initial" type="number" step="any" placeholder="0 ако нямаше позиции"></label><label><input id="accounting-flat" type="checkbox"> Нямаше отворени позиции</label><button id="accounting-rebuild">Възстанови статистиката от началото</button><button id="accounting-load">Зареди запазената статистика</button><button id="accounting-copy">Копирай диагностиката</button></div>
+<div class="cards"><div class="card">Equity при проверката<b id="acc-equity">—</b></div><div class="card">ROI по Equity (без движения на средства)<b id="acc-roi">—</b></div><div class="card">ROI по всички сделки<b id="acc-roi_fills">—</b></div><div class="card">Промяна спрямо $100 (без корекция)<b id="acc-raw_roi">—</b></div><div class="card">Реализиран бруто<b id="acc-gross">—</b></div><div class="card">Такси<b id="acc-fees">—</b></div><div class="card">Реализиран нето<b id="acc-net">—</b></div><div class="card">Funding<b id="acc-funding">—</b></div><div class="card">Нереализиран P/L<b id="acc-unreal">—</b></div><div class="card">Нетни депозити / тегления<b id="acc-flow">—</b></div><div class="card">Такси при теглене<b id="acc-withdraw_fee">—</b></div><div class="card">Изчислен Equity<b id="acc-expected">—</b></div><div class="card">Необяснена разлика<b id="acc-diff">—</b></div><div class="card">Оборот<b id="acc-turnover">—</b></div><div class="card">Изпълнения<b id="acc-fills">—</b></div><div class="card">Затварящи ордери<b id="acc-closed">—</b></div><div class="card">WIN RATE · затворени позиции<b id="acc-win">—</b></div><div class="card">Отворени позиции<b id="acc-open">—</b></div></div><p id="accounting-status" role="status" class="muted">Очаква се възстановяване или зареждане от D1.</p><details><summary>Пълна счетоводна диагностика · по монети</summary><pre id="accounting-json">—</pre></details><p class="muted">Снимка към последната проверка, не автоматично обновяван баланс. При непълни данни ROI по сделки и WIN RATE се скриват. Funding не участва в WIN RATE. Статистиката е за целия акаунт (не само COPY); неподдържани операции се маркират за проверка.</p></section>
 <section><h2>LIVE COPY · OVERVIEW <small>Реални данни · текуща сесия</small></h2>
 <div class="cards">
 <div class="card">Капитал при START<b id="ov-capital">—</b><button id="capital-100">КАПИТАЛ $100</button></div>
@@ -2622,6 +2737,29 @@ $('copy-recent').onclick=async()=>{
 const ovMoney=v=>typeof v==='number'&&Number.isFinite(v)?'$'+v.toFixed(2):'—';
 const ovNumber=v=>typeof v==='number'&&Number.isFinite(v)?String(v):'—';
 const ovPercent=v=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(2)+'%':'—';
+let accountingReport=null,accountingLoaded=false,accountingBusy=false;
+function accountingLocal(ms){const d=new Date(ms);return new Date(ms-d.getTimezoneOffset()*60000).toISOString().slice(0,23);}
+function showAccounting(r){
+ accountingReport=r;if(!r)return;
+ $('accounting-start').value=accountingLocal(r.start_ms);$('accounting-initial').value=r.initial_unrealized_usd;$('accounting-flat').checked=r.initial_flat;
+ const values={equity:ovMoney(r.equity_usd),roi:ovPercent(r.roi_by_equity_pct),roi_fills:ovPercent(r.roi_by_fills_pct),raw_roi:ovPercent(r.unadjusted_equity_roi_pct),gross:ovMoney(r.realized_gross_usd),fees:ovMoney(r.fees_usd),net:ovMoney(r.realized_net_usd),funding:ovMoney(r.funding_usd),unreal:ovMoney(r.unrealized_usd),flow:ovMoney(r.external_net_flow_usd),withdraw_fee:ovMoney(r.withdrawal_fees_usd),expected:ovMoney(r.expected_equity_usd),diff:ovMoney(r.equity_difference_usd),turnover:ovMoney(r.turnover_usd),fills:ovNumber(r.fill_count),closed:ovNumber(r.closing_orders),win:ovPercent(r.complete_positions_win_rate_pct),open:ovNumber(r.open_positions)};
+ for(const [k,v] of Object.entries(values))$('acc-'+k).textContent=v;
+ $('accounting-json').textContent=JSON.stringify(r,null,2);
+ $('accounting-status').textContent=(r.verification==='RECONCILED_WITHIN_0.05_USD'?'Съгласувано до $0.05 (не е доказателство за пълна история)':'НЕПЪЛНА ПРОВЕРКА · '+(r.warnings||[]).join(' | '))+' · Снимка: '+new Date(r.captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'});
+}
+async function loadAccounting(){if(accountingBusy)return;accountingBusy=true;try{const d=await call('accounting-history');accountingLoaded=true;if(d.report)showAccounting(d.report);else{if(d.suggested_start_ms&&!$('accounting-start').value)$('accounting-start').value=accountingLocal(d.suggested_start_ms);$('accounting-status').textContent='Няма запазена статистика. Потвърди оригиналния START и началния P/L.';}}catch(e){$('accounting-status').textContent=String(e);}finally{accountingBusy=false;}}
+$('accounting-load').onclick=loadAccounting;
+$('accounting-flat').onchange=()=>{if($('accounting-flat').checked)$('accounting-initial').value='0';};
+$('accounting-rebuild').onclick=async()=>{
+ if(accountingBusy)return;const start=Date.parse($('accounting-start').value),v=$('accounting-initial').value,flat=$('accounting-flat').checked;
+ if(!Number.isFinite(start)||v.trim()===''||!Number.isFinite(Number(v))){$('accounting-status').textContent='Въведи точния оригинален START и началния нереализиран P/L.';return;}
+ if(!confirm('Потвърждаваш ли, че тогава капиталът е бил точно $100? Проверката чете историята и записва само статистика.'))return;
+ const replace=!!accountingReport&&(accountingReport.start_ms!==start||accountingReport.initial_unrealized_usd!==Number(v)||accountingReport.initial_flat!==flat);
+ if(replace&&!confirm('Променяш вече запазеното начало на отчитане. Продължи?'))return;
+ accountingBusy=true;$('accounting-rebuild').disabled=true;$('accounting-status').textContent='Извличане на борсовата история…';
+ try{const d=await call('accounting-rebuild','POST',{confirm:'REBUILD_ACCOUNTING_FROM_CONFIRMED_START',start_ms:start,initial_unrealized_usd:Number(v),initial_flat:flat,replace_baseline:replace});showAccounting(d.report);accountingLoaded=true;}catch(e){$('accounting-status').textContent='Проверка неуспешна (старият запис е запазен): '+String(e);}finally{accountingBusy=false;$('accounting-rebuild').disabled=false;}
+};
+$('accounting-copy').onclick=async()=>{if(!accountingReport)return;try{await navigator.clipboard.writeText(JSON.stringify(accountingReport,null,2));$('accounting-status').textContent+=' · Копирано!';}catch(e){const el=document.createElement('textarea');el.value=JSON.stringify(accountingReport,null,2);el.style.position='fixed';el.style.left='-9999px';document.body.appendChild(el);el.select();let ok=false;try{ok=document.execCommand('copy');}catch(e){}finally{el.remove();}$('accounting-status').textContent+=ok?' · Копирано!':' · Копирането е блокирано';}};
 let overviewLastFetch=0,overviewBusy=false;
 let positionStatus=null,positionSnapshot=null,positionSnapshotError=false;
 function renderPositions(){
@@ -2647,6 +2785,7 @@ async function refreshOverview(force=false){
  overviewBusy=true;
  try{
   const o=await call('overview');
+  if(!accountingLoaded&&!accountingBusy)void loadAccounting();
   overviewLastFetch=Date.now();
   positionSnapshot=o;positionSnapshotError=false;renderPositions();
   const v={capital:ovMoney(o.capital_reference_usd),equity:ovMoney(o.equity_usd),roi:ovPercent(o.roi_pct),
@@ -2730,8 +2869,8 @@ export async function serveLiveCopyDashboard(request:Request,env:LiveDashboardEn
  }
  if(!secret||(!bearer&&!(await validSession(request,secret))))return json({ok:false,error:'UNAUTHORIZED'},401);
  if(!bearer&&request.method!=='GET'&&request.headers.get('origin')!==url.origin)return json({ok:false,error:'ORIGIN_REJECTED'},403);
- if(!['status','overview','capital-100','start','stop','sync','account','close','close-all','full-reset'].includes(action))return json({ok:false,error:'NOT_CONNECTED',detail:'Manual close requires STOP, both server-side flags and explicit confirmation.'},501);
- if((['status','overview'].includes(action)&&request.method!=='GET')||(!['status','overview'].includes(action)&&request.method!=='POST'))return json({ok:false,error:'METHOD_NOT_ALLOWED'},405);
+ if(!['status','overview','accounting-history','accounting-rebuild','capital-100','start','stop','sync','account','close','close-all','full-reset'].includes(action))return json({ok:false,error:'NOT_CONNECTED',detail:'Manual close requires STOP, both server-side flags and explicit confirmation.'},501);
+ if((['status','overview','accounting-history'].includes(action)&&request.method!=='GET')||(!['status','overview','accounting-history'].includes(action)&&request.method!=='POST'))return json({ok:false,error:'METHOD_NOT_ALLOWED'},405);
  if(!env.LIVE_COPY_CONTROLLER)return json({ok:false,error:'CONTROLLER_BINDING_MISSING'},503);
  try{const id=env.LIVE_COPY_CONTROLLER.idFromName('live-copy-v23');const stub=env.LIVE_COPY_CONTROLLER.get(id);const upstream=await stub.fetch(new Request('https://live-copy.internal/'+action,{method:request.method,headers:{authorization:`Bearer ${env.LIVE_COPY_ADMIN_TOKEN}`,...(request.method==='POST'?{'content-type':'application/json'}:{})},...(request.method==='POST'?{body:await request.text()}:{})}));return new Response(upstream.body,{status:upstream.status,headers:{'content-type':'application/json','cache-control':'no-store'}});}catch(e){return json({ok:false,error:'CONTROLLER_UNAVAILABLE',detail:String(e)},503);}
 }
