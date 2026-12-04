@@ -1,3 +1,4 @@
+// STAGE18 PROPORTIONAL REDUCE + FRESH OPEN / REVERSAL + COPY RECENT EVENTS.
 // STAGE18 CLOID FALLBACK: explicit unknownOid can enter existing two-snapshot recovery; never fabricate a fill.
 // STAGE18 EXCHANGE RECOVERY: fair oldest-check scheduling, genuine-fill filtering, known-OID terminal reconciliation. No replay.
 // STAGE18: ZEC enabled under the same execution rules as other assets.
@@ -23,6 +24,23 @@ function liveCopyInitialEntryNotional(selectedLeverage:number):number {
   );
 }
 
+// Shared entry sizing, rounded UP to the exchange lot so the $10.40 floor is not lost.
+function liveCopyInitialEntryQty(price:number,szDecimals:number,leverage:number):number {
+  if(!Number.isFinite(price)||price<=0||!Number.isInteger(szDecimals)||szDecimals<0||szDecimals>8)
+    throw Error('INVALID_ENTRY_PRICE_OR_PRECISION');
+  const lot=10**szDecimals;
+  const qty=Math.ceil(liveCopyInitialEntryNotional(leverage)/price*lot-1e-9)/lot;
+  if(!(qty>0)||qty*price+1e-8<LIVE_COPY_MIN_ORDER_NOTIONAL_USD||qty*price>LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD+1e-8)
+    throw Error('ENTRY_LOT_OUTSIDE_NOTIONAL_LIMITS');
+  return qty;
+}
+// Do not rebase upward: retain unexecuted micro reductions across source fills.
+function liveCopyReductionScale(scale:number,own:number,before:number,after:number):number {
+  if(Math.abs(own)>1e-10 && Math.sign(own)===Math.sign(before) &&
+      Math.sign(before)===Math.sign(after) && Math.abs(after)<Math.abs(before)-1e-10)
+    return Math.min(scale,Math.abs(own)/Math.abs(before));
+  return scale;
+}
 
 // STAGE18 SOURCE-REDUCTION GUARD (2026-11-20): Never increase copy exposure on a source PARTIAL_CLOSE / CLOSE. Preserve desired target and record skipped mismatch.
 // Stage18 reconciliation: per-intent historical OID matching; rate-limited reconciliation; no trade sizing changes.
@@ -83,7 +101,7 @@ const truncate=(q:number,d:number)=>Math.floor(Math.max(0,q)*10**d+1e-9)/10**d;
 const round=(q:number)=>Math.round(q*1e10)/1e10;
 export function planCopyAction(input:{
   state:CopyCoinState; whaleTargetQty:number; price:number; szDecimals:number;
-  minimumNotional?:number;
+  minimumNotional?:number; nearFlatFullClose?:boolean;
 }):CopyProposal {
   const {state:s,whaleTargetQty:target,price,szDecimals:d}=input;
   const min=input.minimumNotional??LIVE_COPY_MIN_ORDER_NOTIONAL_USD;
@@ -110,7 +128,7 @@ export function planCopyAction(input:{
   // near-full position when the source has already reduced its exposure >=75%.
   // A single FULL_CLOSE reduce-only order replaces a sub-minimum partial only
   // when the current close quantity itself reaches the strategy minimum.
-  if(!increasing && sign(actual)!==0 && sign(desired)===sign(actual) &&
+  if(input.nearFlatFullClose!==false && !increasing && sign(actual)!==0 && sign(desired)===sign(actual) &&
       Math.abs(desired)<=Math.abs(actual)*0.25+tiny &&
       Math.abs(actual)*price+tiny>=min){
     const closeQty=truncate(Math.abs(actual),d);
@@ -289,14 +307,14 @@ namespace M_live_copy_bridge_v2_3_stage6 {
 export type BridgeResult={state:CopyCoinState;ledger:LiveLedger;proposal:CopyProposal;intent:CopyIntent|null};
 const terminal=(status:string)=>status==='FILLED'||status==='REJECTED'||status==='CANCELLED';
 const sideFor=(p:CopyProposal):'BUY'|'SELL'=>p.signedDelta>0?'BUY':'SELL';
-export function planAndReserve(input:{state:CopyCoinState;ledger:LiveLedger;whaleTargetQty:number;price:number;szDecimals:number;sourceFillId:string;intentId:string;now:number;minimumNotional?:number}):BridgeResult {
+export function planAndReserve(input:{state:CopyCoinState;ledger:LiveLedger;whaleTargetQty:number;price:number;szDecimals:number;sourceFillId:string;intentId:string;now:number;minimumNotional?:number;nearFlatFullClose?:boolean}):BridgeResult {
   const {state,ledger,sourceFillId,intentId,now}=input;
   if(!sourceFillId||!intentId||!Number.isFinite(now)||now<=0)throw Error('INVALID_EVENT_ID');
   if(ledger.suspendedCoins[state.coin]||state.suspended)throw Error('COIN_SUSPENDED');
   const expected=ledger.confirmedByCoin[state.coin]||0;
   if(Math.abs(expected-state.confirmedOwnQty)>1e-9)throw Error('LEDGER_STATE_MISMATCH');
   if(Object.values(ledger.intents).some(i=>i.coin===state.coin&&!terminal(i.status)))throw Error('UNRESOLVED_COIN_INTENT');
-  const proposal=planCopyAction({state,whaleTargetQty:input.whaleTargetQty,price:input.price,szDecimals:input.szDecimals,minimumNotional:input.minimumNotional});
+  const proposal=planCopyAction({state,whaleTargetQty:input.whaleTargetQty,price:input.price,szDecimals:input.szDecimals,minimumNotional:input.minimumNotional,nearFlatFullClose:input.nearFlatFullClose});
   if(proposal.kind==='NONE')return {state,ledger,proposal,intent:null};
   const nextLedger=prepareIntent(ledger,{id:intentId,coin:state.coin,kind:proposal.kind,side:sideFor(proposal),reduceOnly:proposal.reduceOnly,requestedQty:proposal.quantity,sourceFillId},now);
   return {state:{...state,pendingIntentId:intentId},ledger:nextLedger,proposal,intent:nextLedger.intents[intentId]};
@@ -952,6 +970,18 @@ export class LiveCopyControllerStage7 {
     }
     throw Error('OVERVIEW_UNSUPPORTED_ACCOUNT_MODE:'+String(mode));
   }
+  private async entryMarginCheck(account:Awaited<ReturnType<typeof readLiveAccount>>,notional:number,leverage:number){
+    const required=notional/leverage;
+    if(!Number.isFinite(required)||required<=0)throw Error('INVALID_ENTRY_MARGIN');
+    // A standard perp account may spend its withdrawable balance, not unrelated spot USDC.
+    if(Number.isFinite(account.withdrawable)&&account.withdrawable>=required)return {required,available:account.withdrawable};
+    // Unified collateral is not always reflected in perp withdrawable. Use the existing
+    // account-mode-aware balance calculation as a conservative local precheck only.
+    const b=await this.overviewBalances(account);
+    const available=b.mode==='unifiedAccount'?Math.max(0,b.free-Math.max(0,b.spotHold)):Math.max(0,account.withdrawable);
+    if(!Number.isFinite(available))throw Error('ENTRY_MARGIN_UNAVAILABLE');
+    return {required,available};
+  }
   private liveOverviewCache:{at:number;sessionStart:number|null;data:any}|null=null;
   // A bad source signal is not an exchange-order failure. Drop its local copy
   // history only when no confirmed exchange exposure or unresolved order exists.
@@ -1418,7 +1448,7 @@ export class LiveCopyControllerStage7 {
     if(!previous){this.audit(snap,'MARKET_CLOSE_QUEUED',coin,`owned=${qty}; source_target=${target}; close_before_reverse`);await this.save(snap);}
     return true;
   }
-  private async processMarketCloseTasks(onlyCoin?:string){
+  private async processMarketCloseTasks(onlyCoin?:string,allowReverseOpen=false){
     const snap=await this.load();if(!this.liveAuthorized(snap))return;
     if(Date.now()<(await this.state.storage.get<number>(this.RATE_KEY)||0))return;
     if(Date.now()<(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))return;
@@ -1452,20 +1482,65 @@ export class LiveCopyControllerStage7 {
       if(qty===0){
         if(Math.abs(expected)>1e-9){await log('MARKET_CLOSE_POSITION_MISMATCH',`exchange=0; ledger=${expected}`);return;}
         const latest=await this.load();if(!this.liveAuthorized(latest))return;
-        // Confirmed flat, no resting order. Start opposite accumulation from the newest
-        // observed target, not a replay of earlier fills; do NOT force a $20 re-entry.
+        // A close obligation survives restart. A reverse OPEN is permitted only after
+        // confirmed flat, no resting order, and processing the available source rows.
         const currentTasks=await this.marketCloseTasks();const current=currentTasks[coin];if(!current)return;
-        if(Math.abs(current.sourceTarget)>1e-10){
-          const price=Number(current.sourcePrice);
-          const scale=Math.min(current.scale,LIVE_COPY_MIN_ORDER_NOTIONAL_USD/(Math.abs(current.sourceTarget)*price));
-          if(!Number.isFinite(scale)||scale<=0)throw Error('MARKET_CLOSE_INVALID_ACCUMULATION_SCALE');
-          latest.coins[coin]={coin,anchorTargetQty:current.sourceTarget,scale,confirmedOwnQty:0,pendingIntentId:null,
-            suspended:false,lastFillId:current.sourceFillId,lastWhaleTarget:current.sourceTarget,lastPrice:price,
-            lastEventAt:current.sourceTime,episode:current.episode+1,reversalAccumulating:true};
-          this.audit(latest,'REVERSAL_OPEN_ACCUMULATING',coin,`exchange_flat=true; threshold=10; scale=${scale}; next_fresh_signal`);
-        }else{delete latest.coins[coin];this.audit(latest,'MARKET_CLOSE_FLAT_CONFIRMED',coin,'exchange=0; no open orders');}
-        // Save the new accumulator before removing the durable close obligation.
-        await this.save(latest);delete currentTasks[coin];await this.state.storage.put(CLOSE_TASKS_KEY,currentTasks);return;
+        if(Math.abs(current.sourceTarget)<=1e-10){
+          delete latest.coins[coin];this.audit(latest,'MARKET_CLOSE_FLAT_CONFIRMED',coin,'exchange=0; no open orders');
+          await this.save(latest);delete currentTasks[coin];await this.state.storage.put(CLOSE_TASKS_KEY,currentTasks);return;
+        }
+        if(!allowReverseOpen){current.lastAttempt=0;await this.state.storage.put(CLOSE_TASKS_KEY,currentTasks);return;}
+        const sourceMs=current.sourceTime<1e11?current.sourceTime*1000:current.sourceTime;
+        const referencePrice=Number((await this.markMids())[coin]);
+        if(!Number.isFinite(referencePrice)||referencePrice<=0)throw Error('REVERSAL_INVALID_MARK_PRICE');
+        const selectedLeverage=Math.min(LIVE_COPY_PREFERRED_LEVERAGE,Number(asset.maxLeverage));
+        const initialQty=liveCopyInitialEntryQty(referencePrice,asset.szDecimals,selectedLeverage);
+        const record:Coin={coin,anchorTargetQty:current.sourceTarget,scale:initialQty/Math.abs(current.sourceTarget),confirmedOwnQty:0,pendingIntentId:null,
+          suspended:false,lastFillId:current.sourceFillId,lastWhaleTarget:current.sourceTarget,lastPrice:referencePrice,
+          lastEventAt:current.sourceTime,episode:current.episode+1,reversalAccumulating:true};
+        // Never replay an expired or already attempted reverse entry. A subsequent fresh
+        // source increase can open with the same shared entry sizing.
+        const reverseId=`REVERSAL_OPEN:${coin}:${current.sourceFillId}`;
+        let reason='';
+        if(!Number.isFinite(sourceMs)||Date.now()-sourceMs>120000||sourceMs-Date.now()>30000||sourceMs<(latest.startedAt||0))reason='STALE_SOURCE_TARGET';
+        else if(Math.abs(referencePrice-current.sourcePrice)/referencePrice>0.005)reason='STALE_SOURCE_PRICE';
+        else if(ledger.intents[reverseId])reason='ALREADY_ATTEMPTED';
+        else {
+          const margin=await this.entryMarginCheck(account,initialQty*referencePrice,selectedLeverage);
+          if(margin.available+1e-9<margin.required)reason=`INSUFFICIENT_FREE_MARGIN required=${margin.required}; available=${margin.available}`;
+        }
+        if(reason){
+          latest.coins[coin]=record;this.audit(latest,'REVERSAL_OPEN_SKIPPED',coin,reason+'; next fresh increase');
+          await this.save(latest);delete currentTasks[coin];await this.state.storage.put(CLOSE_TASKS_KEY,currentTasks);return;
+        }
+        if(!this.liveAuthorized(latest))return;
+        const planned=planAndReserve({state:record,ledger,whaleTargetQty:current.sourceTarget,price:referencePrice,szDecimals:asset.szDecimals,
+          sourceFillId:current.sourceFillId,intentId:reverseId,now:Date.now()});
+        if(!planned.intent||planned.proposal.kind!=='OPEN'||planned.proposal.reduceOnly)throw Error('REVERSAL_OPEN_PLAN_INVALID:'+planned.proposal.reason);
+        // Retire close task BEFORE starting an opposite-side write. A crash here can
+        // miss an entry but must never cause a duplicate entry or close the new side.
+        latest.coins[coin]=record;await this.save(latest);
+        delete currentTasks[coin];await this.state.storage.put(CLOSE_TASKS_KEY,currentTasks);
+        intentId=reverseId;
+        await this.state.storage.put('live_copy_v23_ledger',planned.ledger);
+        latest.coins[coin]=planned.state as Coin;await this.save(latest);
+        const submitting=beginSubmission(planned.state,planned.ledger,intentId,Date.now());
+        await this.state.storage.put('live_copy_v23_ledger',submitting.ledger);
+        const result=await executeLiveIoc(this.env,{intentId,coin,direction:current.sourceTarget>0?'LONG':'SHORT',quantity:planned.proposal.quantity,
+          reduceOnly:false,referencePrice},account);
+        const settled=applyTrustedReceipt(submitting.state,submitting.ledger,{intentId,coin,status:result.status,executed:result.executed,
+          filledQty:result.filledQty,requestedQty:result.requestedQty,oid:result.oid},Date.now());
+        await this.state.storage.put('live_copy_v23_ledger',settled.ledger);
+        const after=await this.load();after.coins[coin]=settled.state as Coin;
+        if(settled.outcome==='FILLED'){
+          after.coins[coin].scale=Math.abs(settled.ledger.confirmedByCoin[coin])/Math.abs(current.sourceTarget);
+          after.coins[coin].reversalAccumulating=false;
+        }
+        this.audit(after,'REVERSAL_OPEN_'+settled.outcome,coin,`intent=${intentId}; leverage=${selectedLeverage}; requested_qty=${planned.proposal.quantity}; filled_qty=${result.filledQty??0}; fill_price=${result.averageFillPrice??0}; threshold=${LIVE_COPY_MIN_ORDER_NOTIONAL_USD}; response=${JSON.stringify(result.raw??result.status).slice(0,300)}`);
+        await this.save(after);this.liveOverviewCache=null;
+        if(settled.outcome==='UNKNOWN'||settled.outcome==='PARTIAL')await this.isolateExchangeCoin(coin,intentId,settled.outcome);
+        if(typeof result.raw==='string'&&/HTTP_429/.test(result.raw))await this.deferRateLimit(coin,result.raw);
+        return;
       }
       if(Math.abs(expected-qty)>1e-9)throw Error('MARKET_CLOSE_POSITION_MISMATCH');
       const owned=snap.coins[coin];
@@ -1716,7 +1791,7 @@ export class LiveCopyControllerStage7 {
         return json(data);
       }catch(e){return json({ok:false,error:'LIVE_OVERVIEW_READ_FAILED',detail:String(e)},503);}
     }
-    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_MARKET_CLOSE_SIGNING_FIX',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_PROPORTIONAL_REDUCE_DYNAMIC_REVERSAL',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -1916,7 +1991,6 @@ export class LiveCopyControllerStage7 {
         return json({ok:true,bootstrapped:true,session:cursor.session,rowid:cursor.rowid,processed:0,trading_enabled:this.liveEnabled()});
       }
       await this.reconcileIsolatedCoins();
-      await this.processMarketCloseTasks();
       const closeRetryAfter=await this.state.storage.get<number>(this.RATE_KEY)||0;
       if(Date.now()<closeRetryAfter)return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:closeRetryAfter,processed:0,ignored:0,cursor});
       // SKIP -> RECORD -> NEXT: never replay an earlier public fill as a delayed order.
@@ -1925,7 +1999,7 @@ export class LiveCopyControllerStage7 {
       const rows=await this.env.DB.prepare('SELECT rowid,session_id,fill_id,at,coin,action,payload FROM mc_watch_events WHERE rowid>? ORDER BY rowid ASC LIMIT 100').bind(cursor.rowid).all<{rowid:number;session_id:string;fill_id:string;at:number;coin:string;action:string;payload:string}>();
       // Fetch metadata ONLY when source fills are waiting. A dashboard REFRESH
       // is read-only and must never trigger a /meta request or stop LIVE.
-      if(!(rows.results||[]).length){return json({ok:true,trading_enabled:this.liveAuthorized(s),processed:0,ignored:0,cursor,has_more:false});}
+      if(!(rows.results||[]).length){await this.processMarketCloseTasks(undefined,true);return json({ok:true,trading_enabled:this.liveAuthorized(await this.load()),processed:0,ignored:0,cursor,has_more:false});}
       const META_KEY='live_copy_v23_stage15_metadata_cache';
       const META_RETRY_KEY='live_copy_v23_stage15_meta_retry_after';
       const now=Date.now();
@@ -2047,6 +2121,7 @@ export class LiveCopyControllerStage7 {
         await this.state.storage.put('live_copy_v23_d1_cursor',cursor);
       }
       if(failure)await this.halt('SYNC_FAILED:'+String(failure.error));
+      else await this.processMarketCloseTasks(undefined,(rows.results||[]).length<100);
       return json({ok:!failure,trading_enabled:this.liveAuthorized(await this.load()),processed,ignored,cursor,failure,has_more:(rows.results||[]).length===100},failure?409:200);
     }
     if(path==='/reconcile'){
@@ -2192,8 +2267,7 @@ export class LiveCopyControllerStage7 {
         let entryLeverage;
         try{entryLeverage=await resolveCoinLeverage(coin);}
         catch(e){return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:String(e)},503);}
-        const entryNotional=liveCopyInitialEntryNotional(entryLeverage.selectedLeverage);
-        old.scale=(Math.ceil(entryNotional/price*10**sz_decimals-1e-9)/10**sz_decimals)
+        old.scale=liveCopyInitialEntryQty(price,sz_decimals,entryLeverage.selectedLeverage)
           /Math.abs(whale_target_qty||whale_before_qty);
         old.anchorTargetQty=whale_before_qty;
       }
@@ -2241,22 +2315,30 @@ export class LiveCopyControllerStage7 {
       if(Math.abs(prior.confirmedByCoin[coin]||0)>1e-9 || Object.values(prior.intents).some(i=>i.coin===coin&&['PREPARED','SUBMITTING','UNKNOWN','PARTIAL'].includes(i.status)))
         return json({ok:false,error:'PRIOR_EPISODE_NOT_CLOSED'},409);
     }
-    const entryLot=10**sz_decimals;
+    const sourceReduction = Math.abs(whale_before_qty)>1e-10 &&
+      (Math.abs(whale_target_qty)<1e-10 ||
+        (Math.sign(whale_before_qty)===Math.sign(whale_target_qty) &&
+         Math.abs(whale_target_qty)<Math.abs(whale_before_qty)-1e-10));
+    const freshEntry=(!old||newEpisode||Math.abs(old.confirmedOwnQty)<1e-10)&&!sourceReduction&&Math.abs(whale_target_qty)>1e-10;
     let initialQty=0;
-    if(!old||newEpisode){
+    if(freshEntry){
       let entryLeverage;
       try{entryLeverage=await resolveCoinLeverage(coin);}
       catch(e){return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:String(e)},503);}
-      const entryNotional=liveCopyInitialEntryNotional(entryLeverage.selectedLeverage);
-      initialQty=Math.ceil(entryNotional/price*entryLot-1e-9)/entryLot;
+      try{initialQty=liveCopyInitialEntryQty(price,sz_decimals,entryLeverage.selectedLeverage);}
+      catch(e){return json({ok:false,error:'INVALID_SCALE',detail:String(e)},409);}
     }
-    const scale=(!old||newEpisode)?initialQty/Math.abs(whale_target_qty):old.scale;
+    const scale=freshEntry?initialQty/Math.abs(whale_target_qty):
+      liveCopyReductionScale(old!.scale,old!.confirmedOwnQty,whale_before_qty,whale_target_qty);
     if(!Number.isFinite(scale)||scale<=0)return json({ok:false,error:'INVALID_SCALE'},400);
-    const record:Coin=(old&&!newEpisode)?{...old,lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,lastFillId:fill_id}:{coin,anchorTargetQty:whale_target_qty,scale,confirmedOwnQty:0,pendingIntentId:null,suspended:false,lastFillId:fill_id,lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,episode:(old?.episode||0)+1};
+    const record:Coin=(old&&!newEpisode)?{...old,scale,lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,lastFillId:fill_id}:{coin,anchorTargetQty:whale_target_qty,scale,confirmedOwnQty:0,pendingIntentId:null,suspended:false,lastFillId:fill_id,lastWhaleTarget:whale_target_qty,lastPrice:price,lastEventAt:time,episode:(old?.episode||0)+1};
     const ledger=await this.ledger();
     if(ledger.suspendedCoins[coin])return json({ok:false,error:'MANUALLY_CLOSED_COIN_REQUIRES_REARM'},409);
+    if(old&&sourceReduction&&scale<old.scale){
+      this.audit(s,'SOURCE_REDUCTION_PROPORTIONAL_REBASE',coin,`source_before=${whale_before_qty}; source_after=${whale_target_qty}; own=${old.confirmedOwnQty}; old_scale=${old.scale}; new_scale=${scale}; desired=${whale_target_qty*scale}`);
+    }
     if(!this.liveAuthorized(s)){
-      const proposal=planCopyAction({state:record,whaleTargetQty:whale_target_qty,price,szDecimals:sz_decimals});
+      const proposal=planCopyAction({state:record,whaleTargetQty:whale_target_qty,price,szDecimals:sz_decimals,nearFlatFullClose:false});
       s.coins[coin]=record;s.seen[id]=Date.now();this.audit(s,'DRY_RUN_PROPOSAL',coin,`${proposal.kind}:${proposal.reason}`);
       if(Object.keys(s.seen).length>=25000){s.mode='STOPPED';this.audit(s,'DEDUP_CAP_STOP');}
       await this.save(s);
@@ -2265,14 +2347,10 @@ export class LiveCopyControllerStage7 {
     // Most incoming fills only move a few cents in copied notional. Decide
     // whether an order is executable BEFORE asking Hyperliquid for any live data.
     // This preserves the original accumulator and avoids API bursts per micro-fill.
-    const preview=planCopyAction({state:record,whaleTargetQty:whale_target_qty,price,szDecimals:sz_decimals});
+    const preview=planCopyAction({state:record,whaleTargetQty:whale_target_qty,price,szDecimals:sz_decimals,nearFlatFullClose:false});
     // A source-side reduction can expose an older positive accumulator gap.
     // Do not send an ADD/OPEN for that gap while the trader is reducing exposure.
     // Only an actual new source increase is allowed to trigger new exposure.
-    const sourceReduction = Math.abs(whale_before_qty)>1e-10 &&
-      (Math.abs(whale_target_qty)<1e-10 ||
-        (Math.sign(whale_before_qty)===Math.sign(whale_target_qty) &&
-         Math.abs(whale_target_qty)<Math.abs(whale_before_qty)-1e-10));
     if(sourceReduction && (preview.kind==='ADD'||preview.kind==='OPEN'||
         (preview.kind==='PARTIAL_CLOSE'&&!preview.reduceOnly))){
       s.coins[coin]=record;s.seen[id]=Date.now();
@@ -2282,7 +2360,7 @@ export class LiveCopyControllerStage7 {
       return json({ok:true,ignored:true,reason:'SOURCE_REDUCTION_ADD_BLOCKED',
         proposal:preview,exchange_order_sent:false,trading_enabled:true});
     }
-    if(preview.kind==='NONE'){
+    if(preview.kind==='NONE'&&!freshEntry){
       s.coins[coin]=record;s.seen[id]=Date.now();
       this.audit(s,'LIVE_ACCUMULATING',coin,preview.reason);await this.save(s);
       return json({ok:true,proposal:preview,exchange_order_sent:false,trading_enabled:true});
@@ -2313,9 +2391,30 @@ export class LiveCopyControllerStage7 {
       await this.isolateExchangeCoin(coin,pendingIntent.id,pendingIntent.status);
       return json({ok:true,isolated:true,ignored:true,reason:'UNRESOLVED_COIN_INTENT',exchange_order_sent:false});
     }
+    if(freshEntry){
+      try{
+        const asset=account.assetMeta.find(a=>a.coin===coin);
+        if(!asset||asset.szDecimals!==sz_decimals)throw Error('ENTRY_ASSET_PRECISION_MISMATCH');
+        if((account.positions.find(p=>p.coin===coin)?.qty||0)!==0||(ledger.confirmedByCoin[coin]||0)!==0)throw Error('ENTRY_POSITION_NOT_FLAT');
+        const leverage=Math.min(LIVE_COPY_PREFERRED_LEVERAGE,Number(asset.maxLeverage));
+        const qty=liveCopyInitialEntryQty(markPrice,sz_decimals,leverage);
+        record.scale=qty/Math.abs(whale_target_qty);
+        const margin=await this.entryMarginCheck(account,qty*markPrice,leverage);
+        if(margin.available+1e-9<margin.required)throw Error(`INSUFFICIENT_FREE_MARGIN required=${margin.required}; available=${margin.available}`);
+        this.audit(s,'OPEN_SIZING',coin,`leverage=${leverage}; qty=${qty}; notional=${qty*markPrice}; required_margin=${margin.required}; minimum=${LIVE_COPY_MIN_ORDER_NOTIONAL_USD}`);
+      }catch(e){
+        const detail=String(e);
+        if(/(?:HTTP_429|429)/.test(detail)){
+          const retryAfter=await this.deferRateLimit(coin,detail);
+          return json({ok:false,error:'READ_RATE_LIMIT_RETRY',retry_after:retryAfter,detail},503);
+        }
+        s.coins[coin]=record;s.seen[id]=Date.now();this.audit(s,'NEW_ENTRY_REJECTED',coin,detail);await this.save(s);
+        return json({ok:true,ignored:true,reason:detail,exchange_order_sent:false});
+      }
+    }
     const intentId=`AUTO:${coin}:${fill_id}`;
     let planned;
-    try{planned=planAndReserve({state:record,ledger,whaleTargetQty:whale_target_qty,price:markPrice,szDecimals:sz_decimals,sourceFillId:fill_id,intentId,now:Date.now()});}
+    try{planned=planAndReserve({state:record,ledger,whaleTargetQty:whale_target_qty,price:markPrice,szDecimals:sz_decimals,nearFlatFullClose:false,sourceFillId:fill_id,intentId,now:Date.now()});}
     catch(e){await this.halt('INTENT_PLANNING_FAILED:'+String(e).slice(0,120),coin);return json({ok:false,error:'INTENT_PLANNING_FAILED',detail:String(e)},409);}
     if(!planned.intent){s.coins[coin]=record;s.seen[id]=Date.now();this.audit(s,'LIVE_ACCUMULATING',coin,planned.proposal.reason);await this.save(s);return json({ok:true,proposal:planned.proposal,exchange_order_sent:false,trading_enabled:true});}
     // Final guard before ANY intent is committed to storage or sent to Hyperliquid.
@@ -2380,7 +2479,7 @@ export class LiveCopyControllerStage7 {
     let receipt;
     try{
       const result=await executeLiveIoc(this.env,{intentId,coin,direction:planned.proposal.signedDelta>0?'LONG':'SHORT',quantity:planned.proposal.quantity,reduceOnly:planned.proposal.reduceOnly,referencePrice:markPrice},account);
-      receipt={intentId,coin,status:result.status,executed:result.executed,filledQty:result.filledQty,requestedQty:result.requestedQty,oid:result.oid};
+      receipt={intentId,coin,status:result.status,executed:result.executed,filledQty:result.filledQty,requestedQty:result.requestedQty,oid:result.oid,averageFillPrice:result.averageFillPrice};
       if(result.status!=='FILLED')this.audit(s,'LIVE_ORDER_RESPONSE',coin,JSON.stringify(result.raw??result.status).slice(0,500));
     }catch(e){receipt={intentId,coin,status:'UNKNOWN_WRITE_OUTCOME',executed:false};}
     let settled;
@@ -2388,7 +2487,8 @@ export class LiveCopyControllerStage7 {
     catch(e){await this.halt('SETTLEMENT_FAILED:'+String(e).slice(0,120),coin);return json({ok:false,error:'SETTLEMENT_FAILED_RECONCILE',detail:String(e)},409);}
     await this.state.storage.put('live_copy_v23_ledger',settled.ledger);
     s.coins[coin]=settled.state as Coin;
-    this.audit(s,'LIVE_ORDER_'+settled.outcome,coin,intentId);
+    this.audit(s,'LIVE_ORDER_'+settled.outcome,coin,`kind=${planned.proposal.kind}; intent=${intentId}; requested_qty=${planned.proposal.quantity}; filled_qty=${receipt.filledQty??0}; fill_price=${receipt.averageFillPrice??0}; remaining_qty=${settled.ledger.confirmedByCoin[coin]||0}; reduce_only=${planned.proposal.reduceOnly}`);
+    this.liveOverviewCache=null;
     if(settled.outcome==='REJECTED'){
       this.audit(s,'COIN_SIGNAL_SKIPPED_ORDER_REJECTED',coin,`fill=${fill_id}; intent=${intentId}; next signal allowed`);
     }
@@ -2397,14 +2497,14 @@ export class LiveCopyControllerStage7 {
       await this.isolateExchangeCoin(coin,intentId,settled.outcome);
       return json({ok:true,isolated:true,reason:'EXCHANGE_RECONCILIATION_REQUIRED',outcome:settled.outcome,intentId,exchange_order_sent:true},200);
     }
-    if(record.reversalAccumulating && planned.proposal.kind==='OPEN'){
+    if(freshEntry && planned.proposal.kind==='OPEN'){
       if(settled.outcome==='FILLED'){
         const actual=Math.abs(settled.ledger.confirmedByCoin[coin]||0);
         if(actual>0&&Math.abs(whale_target_qty)>1e-10){
           s.coins[coin].scale=actual/Math.abs(whale_target_qty);s.coins[coin].reversalAccumulating=false;
-          this.audit(s,'REVERSAL_SCALE_CONFIRMED',coin,`source_target=${whale_target_qty}; own_qty=${actual}; scale=${s.coins[coin].scale}`);
+          this.audit(s,'OPEN_SCALE_CONFIRMED',coin,`source_target=${whale_target_qty}; own_qty=${actual}; scale=${s.coins[coin].scale}`);
         }
-      }else if(settled.outcome==='REJECTED')this.audit(s,'REVERSAL_WAITING_ENTRY',coin,'definitive rejection; retain accumulation for next fresh increase');
+      }else if(settled.outcome==='REJECTED')this.audit(s,'OPEN_WAITING_FRESH_SIGNAL',coin,'definitive rejection; next fresh increase');
     }
     s.seen[id]=Date.now();await this.save(s);
     return json({ok:true,proposal:planned.proposal,outcome:settled.outcome,intentId,exchange_order_sent:true,trading_enabled:true});
@@ -2507,10 +2607,18 @@ const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta n
 <section><h2>Състояние</h2><div class="cards"><div class="card">MODE<b id="mode">—</b></div><div class="card">REAL EXECUTION<b id="real">—</b></div><div class="card">TRACKED COINS<b id="coins">—</b></div><div class="card">LEDGER INTENTS<b id="intents">—</b></div><div class="card">PROCESSED FILLS<b id="fills">—</b></div></div></section>
 <section><h2>Реални отворени позиции · проследявани монети</h2><p id="positions-note" class="muted">Очаква се борсов snapshot.</p><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Посока</th><th>Цел трейдър</th><th>Наше потвърдено количество</th><th>Реално количество</th><th>P/L USD</th><th>Чакащ intent</th><th>Статус</th><th>Действие</th></tr></thead><tbody id="positions"><tr><td colspan="9">Няма данни</td></tr></tbody></table></div><p class="muted">Отворените позиции са първи, подредени по P/L от най-голяма загуба. P/L е нереализиран от Hyperliquid. CLOSE остава със съществуващите проверки.</p></section>
 <section><h2>Пропуснати сигнали · SKIPPED COINS</h2><p class="muted">Само монети с пропуснат сигнал, последна причина и общ брой пропуски. Данните се пазят отделно от „Последни събития“.</p><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Последна причина</th><th>Тип</th><th>Час</th><th>Брой</th></tr></thead><tbody id="skipped-coins"><tr><td colspan="5">Няма пропуснати сигнали</td></tr></tbody></table></div></section>
-<section><h2>Последни събития</h2><pre id="recent">—</pre></section>
+<section><h2>Последни събития</h2><button id="copy-recent" type="button">Копирай всички събития</button> <span id="copy-recent-status" class="muted" role="status" aria-live="polite"></span><pre id="recent">—</pre></section>
 <script>
 const $=x=>document.getElementById(x);const esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function call(action,method='GET',payload={}){const token=$('token').value.trim();const r=await fetch('/live-copy/api/'+action,{method,headers:{...(token?{authorization:'Bearer '+token}:{}),...(method==='POST'?{'content-type':'application/json'}:{})},...(method==='POST'?{body:JSON.stringify(payload)}:{})});const d=await r.json();if(r.status===401){loggedIn=false;}if(!r.ok)throw Error((d.error||'HTTP '+r.status)+' '+(d.detail||''));return d;}
+$('copy-recent').onclick=async()=>{
+ const value=$('recent').textContent||'';const status=$('copy-recent-status');
+ if(!value||value==='—'){status.textContent='Няма заредени събития';return;}
+ let copied=false;
+ try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(value);copied=true;}}catch(e){}
+ if(!copied){const el=document.createElement('textarea');el.value=value;el.setAttribute('readonly','');el.style.position='fixed';el.style.left='-9999px';document.body.appendChild(el);el.select();el.setSelectionRange(0,el.value.length);try{copied=document.execCommand('copy');}catch(e){}finally{el.remove();}}
+ status.textContent=copied?'Копирано!':'Копирането е блокирано от браузъра';
+};
 const ovMoney=v=>typeof v==='number'&&Number.isFinite(v)?'$'+v.toFixed(2):'—';
 const ovNumber=v=>typeof v==='number'&&Number.isFinite(v)?String(v):'—';
 const ovPercent=v=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(2)+'%':'—';
