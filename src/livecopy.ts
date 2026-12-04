@@ -1524,6 +1524,10 @@ export class LiveCopyControllerStage7 {
           perp_unrealized_usd:balances.unrealized,perp_withdrawable_usd:account.withdrawable,
           free_margin_usd:balances.free,used_margin_usd:balances.used,account_mode:balances.mode,equity_source:balances.source,spot_usdc_total:balances.spotTotal,spot_usdc_hold:balances.spotHold,perp_account_value:account.accountValue,
           open_positions:account.positions.length,
+          real_position_rows:account.positions.map(p=>({coin:p.coin,qty:p.qty,entry:p.entry,
+            unrealized_usd:Number.isFinite(p.unrealized)?p.unrealized:null,
+            margin_usd:Number.isFinite(p.marginUsed)?p.marginUsed:null,
+            ledger_qty:ledger.confirmedByCoin[p.coin]||0})),
           unrealized_usd:account.positions.reduce((v,p)=>v+(Number(p.unrealized)||0),0),
           closed_confirmed_orders:closingIntents.length,
           realized_gross_usd:complete?gross:null,fees_usd:complete?fees:null,
@@ -2344,7 +2348,7 @@ const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta n
 <div class="card">Разлика (EQUITY − очакван)<b id="diag-diff">—</b></div>
 </div><p id="diag-mode" class="muted"></p><p class="muted">Разликата е диагностична: може да включва funding, други сделки, депозити/тегления или особености на баланса. Не е доказателство за грешка.</p></details><p id="overview-note" class="muted">Финансовите данни се зареждат отделно от Hyperliquid, до веднъж на 30 секунди. Не включват стари виртуални сесии.</p></section>
 <section><h2>Състояние</h2><div class="cards"><div class="card">MODE<b id="mode">—</b></div><div class="card">REAL EXECUTION<b id="real">—</b></div><div class="card">TRACKED COINS<b id="coins">—</b></div><div class="card">LEDGER INTENTS<b id="intents">—</b></div><div class="card">PROCESSED FILLS<b id="fills">—</b></div></div></section>
-<section><h2>Проследявани монети · не са потвърдени реални позиции</h2><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Цел трейдър</th><th>Наше потвърдено количество</th><th>Чакащ intent</th><th>Статус</th><th>Действие</th></tr></thead><tbody id="positions"><tr><td colspan="6">Няма данни</td></tr></tbody></table></div><p class="muted">CLOSE на отделна позиция ще се активира едва след реално потвърдено изпълнение и защитена синхронизация с борсата.</p></section>
+<section><h2>Реални отворени позиции · проследявани монети</h2><p id="positions-note" class="muted">Очаква се борсов snapshot.</p><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Посока</th><th>Цел трейдър</th><th>Наше потвърдено количество</th><th>Реално количество</th><th>P/L USD</th><th>Чакащ intent</th><th>Статус</th><th>Действие</th></tr></thead><tbody id="positions"><tr><td colspan="9">Няма данни</td></tr></tbody></table></div><p class="muted">Отворените позиции са първи, подредени по P/L от най-голяма загуба. P/L е нереализиран от Hyperliquid. CLOSE остава със съществуващите проверки.</p></section>
 <section><h2>Пропуснати сигнали · SKIPPED COINS</h2><p class="muted">Само монети с пропуснат сигнал, последна причина и общ брой пропуски. Данните се пазят отделно от „Последни събития“.</p><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Последна причина</th><th>Тип</th><th>Час</th><th>Брой</th></tr></thead><tbody id="skipped-coins"><tr><td colspan="5">Няма пропуснати сигнали</td></tr></tbody></table></div></section>
 <section><h2>Последни събития</h2><pre id="recent">—</pre></section>
 <script>
@@ -2354,12 +2358,31 @@ const ovMoney=v=>typeof v==='number'&&Number.isFinite(v)?'$'+v.toFixed(2):'—';
 const ovNumber=v=>typeof v==='number'&&Number.isFinite(v)?String(v):'—';
 const ovPercent=v=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(2)+'%':'—';
 let overviewLastFetch=0,overviewBusy=false;
+let positionStatus=null,positionSnapshot=null,positionSnapshotError=false;
+function renderPositions(){
+ const d=positionStatus||{};
+ const tracked=new Map((d.coins||[]).map(p=>[p.coin,p]));
+ const snap=positionSnapshot&&positionSnapshot.session_started_at===(d.started_at||null)?positionSnapshot:null;
+ const real=new Map((snap?.real_position_rows||[]).map(p=>[p.coin,p]));
+ const pending=new Set(d.pending_exchange_coins||[]);
+ const rows=[...new Set([...tracked.keys(),...real.keys()])].map(coin=>({coin,p:tracked.get(coin),r:real.get(coin)}));
+ rows.sort((a,b)=>Number(!!b.r)-Number(!!a.r)||(a.r&&b.r?((a.r.unrealized_usd??Infinity)-(b.r.unrealized_usd??Infinity)||a.coin.localeCompare(b.coin)):a.coin.localeCompare(b.coin)));
+ $('positions-note').textContent=snap?'Реални позиции: '+real.size+' · snapshot: '+new Date(snap.captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'})+(positionSnapshotError||Date.now()-snap.captured_at>65000?' · ОСТАРЕЛИ ДАННИ':''):'Борсовите позиции все още не са потвърдени.';
+ $('positions').innerHTML=rows.map(({coin,p,r})=>{
+  const pnl=r?.unrealized_usd;
+  const pnlText=typeof pnl==='number'&&Number.isFinite(pnl)?(pnl>0?'+':pnl<0?'-':'')+'$'+Math.abs(pnl).toFixed(2):'—';
+  const status=(r?'OPEN':snap?'FLAT':'UNVERIFIED')+(pending.has(coin)?' · PENDING EXCHANGE':p?.suspended?' · SUSPENDED':'')+(r&&!p?' · NOT TRACKED':'');
+  return '<tr><td><b>'+esc(coin)+'</b></td><td>'+esc(r?(r.qty>0?'LONG':'SHORT'):'—')+'</td><td>'+esc(p?.lastWhaleTarget??'—')+'</td><td>'+esc(p?.confirmedOwnQty??'—')+'</td><td>'+esc(r?.qty??(snap?0:'—'))+'</td><td style="color:'+(pnl>0?'#64d99b':pnl<0?'#ff808c':'inherit')+'">'+esc(pnlText)+'</td><td>'+esc(p?.pendingIntentId||'—')+'</td><td>'+esc(status)+'</td><td><button class="danger" data-close="'+esc(coin)+'" '+(p&&d.manual_close_enabled&&d.mode==='STOPPED'?'':'disabled')+'>CLOSE</button></td></tr>';
+ }).join('')||'<tr><td colspan="9">Няма позиции или проследявани монети</td></tr>';
+}
+
 async function refreshOverview(force=false){
  if(overviewBusy||(!force&&Date.now()-overviewLastFetch<30000))return;
  overviewBusy=true;
  try{
   const o=await call('overview');
   overviewLastFetch=Date.now();
+  positionSnapshot=o;positionSnapshotError=false;renderPositions();
   const v={capital:ovMoney(o.capital_reference_usd),equity:ovMoney(o.equity_usd),roi:ovPercent(o.roi_pct),
    free:ovMoney(o.free_margin_usd),used:ovMoney(o.used_margin_usd),gross:ovMoney(o.realized_gross_usd),
    fees:ovMoney(o.fees_usd),net:ovMoney(o.realized_net_usd),unreal:ovMoney(o.unrealized_usd),
@@ -2371,7 +2394,7 @@ async function refreshOverview(force=false){
   for(const [k,value] of Object.entries(diagnostic))$('diag-'+k).textContent=ovMoney(value);
   $('diag-mode').textContent='Режим: '+(o.account_mode||'—')+' · Формула: '+(o.equity_source||'—')+' · Капитал: '+(o.capital_source||'—');
   $('overview-note').textContent=[o.roi_note,o.accounting_note,o.equity_source?'Баланс: '+o.equity_source+' · USDC: '+ovMoney(o.spot_usdc_total)+' · Perp: '+ovMoney(o.perp_account_value):null,'Снимка: '+new Date(o.captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'})].filter(Boolean).join(' | ');
- }catch(e){$('overview-note').textContent='OVERVIEW: '+String(e);}
+ }catch(e){positionSnapshotError=true;renderPositions();$('overview-note').textContent='OVERVIEW: '+String(e);}
  finally{overviewBusy=false;}
 }
 $('capital-100').onclick=async()=>{
@@ -2380,7 +2403,7 @@ $('capital-100').onclick=async()=>{
  try{await call('capital-100','POST',{confirm:'SET_CURRENT_SESSION_CAPITAL_100'});overviewLastFetch=0;await refreshOverview(true);$('message').textContent='Капитал $100 е записан за текущата сесия.';}catch(e){$('message').textContent=String(e);}finally{$('capital-100').disabled=false;}
 };
 let refreshBusy=false,resetUiBusy=false,loggedIn=false;
-async function refresh(silent=false){if(refreshBusy)return;refreshBusy=true;try{const d=await call('status');$('mode').textContent=d.mode||'—';$('real').textContent=d.trading_enabled?'LIVE ACTIVE':(d.auto_execution_configured?'LIVE ARMED':'DRY RUN');$('coins').textContent=(d.coins||[]).length;$('intents').textContent=d.ledger_intents??'—';$('fills').textContent=d.processed_event_ids??'—';$('all').disabled=!(d.manual_close_enabled&&d.mode==='STOPPED');$('full-reset').disabled=resetUiBusy;$('start').disabled=!!d.reset_incomplete;if(d.reset_incomplete)$('connection').textContent='FULL RESET INCOMPLETE · повтори FULL RESET';$('positions').innerHTML=(d.coins||[]).map(p=>'<tr><td>'+esc(p.coin)+'</td><td>'+esc(p.lastWhaleTarget)+'</td><td>'+esc(p.confirmedOwnQty)+'</td><td>'+esc(p.pendingIntentId||'—')+'</td><td>'+esc(p.suspended?'SUSPENDED':'TRACKING')+'</td><td><button class=\"danger\" data-close=\"'+esc(p.coin)+'\" '+(d.manual_close_enabled&&d.mode==='STOPPED'?'':'disabled')+'>CLOSE</button></td></tr>').join('')||'<tr><td colspan="6">Няма проследявани монети</td></tr>';const skipped=Array.isArray(d.skipped_coins)?d.skipped_coins:[];
+async function refresh(silent=false){if(refreshBusy)return;refreshBusy=true;try{const d=await call('status');$('mode').textContent=d.mode||'—';$('real').textContent=d.trading_enabled?'LIVE ACTIVE':(d.auto_execution_configured?'LIVE ARMED':'DRY RUN');$('coins').textContent=(d.coins||[]).length;$('intents').textContent=d.ledger_intents??'—';$('fills').textContent=d.processed_event_ids??'—';$('all').disabled=!(d.manual_close_enabled&&d.mode==='STOPPED');$('full-reset').disabled=resetUiBusy;$('start').disabled=!!d.reset_incomplete;if(d.reset_incomplete)$('connection').textContent='FULL RESET INCOMPLETE · повтори FULL RESET';positionStatus=d;renderPositions();const skipped=Array.isArray(d.skipped_coins)?d.skipped_coins:[];
 $('skipped-coins').innerHTML=skipped.length?skipped.map(x=>'<tr><td><b>'+esc(x.coin)+'</b></td><td>'+esc(x.reason)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(new Date(x.at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}))+'</td><td>'+esc(x.count)+'</td></tr>').join(''):'<tr><td colspan="5">Няма пропуснати сигнали</td></tr>';
 $('recent').textContent=JSON.stringify(d.recent||[],null,2);$('connection').textContent=d.reset_incomplete?'FULL RESET INCOMPLETE · повтори FULL RESET':'Връзка: СВЪРЗАН · '+(d.mode||'STATUS OK');void refreshOverview();if(!silent)$('message').textContent='Данните са обновени. LIVE изпълнението е '+(d.trading_enabled?'включено':'изключено')+'.';}catch(e){$('connection').textContent='Връзка: НЕСВЪРЗАН';$('message').textContent='Грешка при обновяването: '+String(e);}finally{refreshBusy=false;}}
 async function control(action){try{const status=await call('status');const live=action==='start'&&status.auto_execution_configured;if(!confirm(live?'ВНИМАНИЕ: START ще изпраща РЕАЛНИ поръчки в Hyperliquid. Продължи?':action==='start'?'Стартирай DRY RUN синхронизацията?':'STOP спира новите ордери, но НЕ затваря позиции. Продължи?'))return;if(live&&!confirm('ПОТВЪРДИ ОТНОВО: реална търговия с 10x ливъридж.'))return;await call(action,'POST',live?{confirm:'START_REAL_HYPERLIQUID_COPY'}:{});overviewLastFetch=0;await refresh();}catch(e){$('message').textContent='Грешка: '+String(e);}}
@@ -2400,7 +2423,7 @@ $('full-reset').onclick=async()=>{
  if(!confirm('НЕОБРАТИМО: изтриване на LIVE COPY и MultiCoin историята (D1 + Durable Objects). Модулите ще бъдат спрени автоматично. Реалните позиции и ордери не се затварят. Продължи?'))return;
  if(prompt('Въведи FULL RESET за окончателно потвърждение')!=='FULL RESET')return;
  resetUiBusy=true;$('full-reset').disabled=true;
- try{let r;try{r=await call('full-reset','POST',{confirm:'DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY',abandon_old_intents:true});}catch(e){if(!String(e).includes('RESET_UNRESOLVED_EXCHANGE_INTENTS'))throw e;if(!confirm('Има стари непотвърдени записи. Борсата е проверена без отворени позиции и ордери. Изтриването не доказва как са изпълнени старите ордери. Изчисти локалната история? '+String(e)))throw e;r=await call('full-reset','POST',{confirm:'DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY',abandon_old_intents:true});}overviewLastFetch=0;await refresh(true);$('message').textContent='FULL RESET: OK. Стартирай MultiCoin Watch, след това LIVE COPY. '+JSON.stringify(r);}
+ try{let r;try{r=await call('full-reset','POST',{confirm:'DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY',abandon_old_intents:true});}catch(e){if(!String(e).includes('RESET_UNRESOLVED_EXCHANGE_INTENTS'))throw e;if(!confirm('Има стари непотвърдени записи. Борсата е проверена без отворени позиции и ордери. Изтриването не доказва как са изпълнени старите ордери. Изчисти локалната история? '+String(e)))throw e;r=await call('full-reset','POST',{confirm:'DELETE_LIVE_COPY_AND_MULTICOIN_HISTORY',abandon_old_intents:true});}positionSnapshot=null;overviewLastFetch=0;await refresh(true);$('message').textContent='FULL RESET: OK. Стартирай MultiCoin Watch, след това LIVE COPY. '+JSON.stringify(r);}
  catch(e){$('message').textContent='FULL RESET: '+String(e);}
  finally{resetUiBusy=false;$('full-reset').disabled=false;}
 };
