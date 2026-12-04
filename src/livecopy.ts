@@ -1,3 +1,4 @@
+// STAGE18 CLOID FALLBACK: explicit unknownOid can enter existing two-snapshot recovery; never fabricate a fill.
 // STAGE18 EXCHANGE RECOVERY: fair oldest-check scheduling, genuine-fill filtering, known-OID terminal reconciliation. No replay.
 // STAGE18: ZEC enabled under the same execution rules as other assets.
 // STAGE18 FULL RESET FIX: verified flat exchange + explicit abandonment of old local intents.
@@ -1167,6 +1168,7 @@ export class LiveCopyControllerStage7 {
       const epsilon=0.51*10**(-precision);
       // New intents have a deterministic client ID persisted before submission.
       // Resolve it directly; never treat an unknownOid response as proof of no execution.
+      let clientOidAbsent=false;
       if(!knownOid && intent.clientOid){
         const lookup=await postInfo({type:'orderStatus',user,oid:intent.clientOid});
         const order=lookup?.order?.order;
@@ -1179,13 +1181,23 @@ export class LiveCopyControllerStage7 {
           const snap=await this.load();this.audit(snap,'COIN_CLIENT_OID_FOUND',coin,knownOid);await this.save(snap);
           return; // next independent cycle uses existing exact-OID reconciliation
         }
+        // Only an explicit unknownOid response enables the conservative local
+        // reservation recovery. It is NOT evidence that no fill occurred.
+        clientOidAbsent=lookup?.status==='unknownOid';
+        if(!clientOidAbsent){
+          check.ownedChecks=0;check.ownedLastAt=0;check.ownedFingerprint='';
+          check.flatUnknownChecks=0;check.flatUnknownLastAt=0;
+          await this.state.storage.put('live_copy_v23_pending_exchange',pending);
+          const snap=await this.load();this.audit(snap,'COIN_CLIENT_OID_LOOKUP_INCONCLUSIVE',coin,String(lookup?.status||'INVALID_RESPONSE'));await this.save(snap);return;
+        }
       }
-      // Legacy intents: retire only the local reservation, NOT a historical fill.
+      // Legacy or explicitly unknown CLOID: retire only the local reservation,
+      // NOT a historical fill. Preserve the client ID for audit.
       // An already-owned position must agree with the ledger and source state.
       const ownedSnap=await this.load();
       const owned=ownedSnap.coins[coin];
       const age=Math.max(Number(intent.createdAt),Number(intent.updatedAt));
-      const eligibleOwned=!knownOid && !intent.clientOid && intent.kind!=='MANUAL_CLOSE' &&
+      const eligibleOwned=!knownOid && (!intent.clientOid || clientOidAbsent) && intent.kind!=='MANUAL_CLOSE' &&
         ['UNKNOWN','SUBMITTING','PREPARED'].includes(intent.status) && intent.confirmedFillQty===0 &&
         Number.isFinite(age) && age>0 && Date.now()-age>=300000 &&
         Math.abs(current)>epsilon && Math.abs(current-expected)<=epsilon &&
@@ -1195,24 +1207,25 @@ export class LiveCopyControllerStage7 {
         Object.values(ledger.intents).some(i=>i.coin===coin && i.id!==intent.id && i.status==='FILLED' && i.confirmedFillQty>0 && !!i.exchangeOid) &&
         !openOrders.some((o:any)=>o.coin===coin);
       if(eligibleOwned){
-        const fingerprint=JSON.stringify([intent.id,expected,current,owned.scale,owned.pendingIntentId]);
+        const fingerprint=JSON.stringify([intent.id,intent.clientOid||null,clientOidAbsent,expected,current,owned.scale,owned.pendingIntentId]);
         if(check.ownedFingerprint!==fingerprint){check.ownedFingerprint=fingerprint;check.ownedChecks=0;check.ownedLastAt=0;}
         if(!check.ownedLastAt || at-check.ownedLastAt>=this.RECONCILE_INTERVAL_MS){check.ownedChecks=(check.ownedChecks||0)+1;check.ownedLastAt=at;}
         await this.state.storage.put('live_copy_v23_pending_exchange',pending);
         if((check.ownedChecks||0)<2){this.audit(ownedSnap,'COIN_OWNED_POSITION_RECHECK',coin,`actual=${current}; expected=${expected}; scale=${owned.scale}`);await this.save(ownedSnap);return;}
         const latest=await this.ledger();const snap=await this.load();
-        if(JSON.stringify(latest)!==JSON.stringify(ledger)||JSON.stringify(snap.coins[coin])!==JSON.stringify(owned))return;
+        const latestPending=await this.state.storage.get<Record<string,{intentId:string}>>('live_copy_v23_pending_exchange')||{};
+        if(Date.now()-at>10000||latestPending[coin]?.intentId!==intent.id||JSON.stringify(latest)!==JSON.stringify(ledger)||JSON.stringify(snap.coins[coin])!==JSON.stringify(owned))return;
         latest.intents[intent.id]={...intent,status:'CANCELLED',updatedAt:Date.now(),lastError:'LOCAL_RESERVATION_RETIRED_OWNED_POSITION_MATCH_HISTORICAL_OUTCOME_UNVERIFIED'};
         latest.lastReconciledAt=Date.now();
         snap.coins[coin]={...owned,confirmedOwnQty:expected,pendingIntentId:null,suspended:false,needsSourceRebase:true};
         await this.state.storage.put('live_copy_v23_ledger',latest);
-        this.audit(snap,'COIN_OWNED_POSITION_RESUMED',coin,`qty=${expected}; scale=${owned.scale}; historical outcome unverified; no replay`);
+        this.audit(snap,'COIN_OWNED_POSITION_RESUMED',coin,`qty=${expected}; scale=${owned.scale}; cloid_unknown=${clientOidAbsent}; historical outcome unverified; no replay`);
         await this.save(snap);
         delete pending[coin];await this.state.storage.put('live_copy_v23_pending_exchange',pending);return;
       }
       check.ownedChecks=0;check.ownedLastAt=0;check.ownedFingerprint='';
       const ageAnchor=Math.max(Number(intent.createdAt),Number(intent.updatedAt));
-      const eligibleFlatUnknown=knownOid===null && !intent.clientOid && intent.kind!=='MANUAL_CLOSE' &&
+      const eligibleFlatUnknown=knownOid===null && (!intent.clientOid || clientOidAbsent) && intent.kind!=='MANUAL_CLOSE' &&
         ['UNKNOWN','SUBMITTING','PREPARED'].includes(intent.status) && intent.confirmedFillQty===0 &&
         Number.isFinite(ageAnchor) && ageAnchor>0 && Date.now()-ageAnchor>=5*60_000 && expected===0 && current===0 &&
         !openOrders.some((o:any)=>o.coin===coin);
@@ -1294,7 +1307,7 @@ export class LiveCopyControllerStage7 {
         check.lastCheck=Date.now();await this.state.storage.put('live_copy_v23_pending_exchange',pending);
         return;
       }
-      if(intent.clientOid&&!knownOid){const snap=await this.load();this.audit(snap,'COIN_CLIENT_OID_UNVERIFIED',coin,intent.clientOid);await this.save(snap);return;}
+      if(intent.clientOid&&!knownOid){const snap=await this.load();this.audit(snap,'COIN_CLIENT_OID_UNVERIFIED',coin,`cloid=${intent.clientOid}; unknown=${clientOidAbsent}; actual=${current}; expected=${expected}; scale=${owned?.scale}; local_qty=${owned?.confirmedOwnQty}; age_ms=${Date.now()-age}; intent_status=${intent.status}; confirmed_fill=${intent.confirmedFillQty}; suspended=${!!ledger.suspendedCoins[coin]}; open_orders=${openOrders.filter((o:any)=>o.coin===coin).length}`);await this.save(snap);return;}
       check.emptyChecks++;
       check.lastCheck=Date.now();
       // Require repeated, independent absence of position, orders and fills
