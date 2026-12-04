@@ -469,7 +469,17 @@ export async function executeLiveIoc(env: LiveCopyEnv, intent: LiveOrderIntent, 
     return {...base,status:'REJECTED',raw:'MARKET_CLOSE_MUST_REDUCE_ENTIRE_VERIFIED_POSITION'};
   const deviation=intent.marketClose?0.02:MAX_PRICE_DEVIATION;
   const limitPx = n(formatPrice(px*(buy?(1+deviation):(1-deviation)),asset.szDecimals));
-  const action = {type:'order',orders:[{a:asset.assetId,b:buy,p:String(limitPx),s:qty.toFixed(asset.szDecimals),r:intent.reduceOnly,t:{limit:{tif:'Ioc'}},c:M_live_copy_ledger_v2_3.clientOidFor(intent.intentId)}],grouping:'na'};
+  // Canonical decimal wire values: sign exactly the strings sent to the exchange.
+  const canonicalDecimal = (value:number, decimals:number) => {
+    const fixed=value.toFixed(decimals);
+    return fixed.includes('.') ? fixed.replace(/0+$/, '').replace(/\.$/, '') : fixed;
+  };
+  const wirePrice=canonicalDecimal(limitPx,Math.max(0,6-asset.szDecimals));
+  const wireSize=canonicalDecimal(qty,asset.szDecimals);
+  if(!/^[0-9]+(?:\.[0-9]+)?$/.test(wirePrice)||!Number(wirePrice)||
+     !/^[0-9]+(?:\.[0-9]+)?$/.test(wireSize)||!Number(wireSize))
+    return {...base,status:'REJECTED',raw:'INVALID_CANONICAL_ORDER_DECIMAL'};
+  const action = {type:'order',orders:[{a:asset.assetId,b:buy,p:wirePrice,s:wireSize,r:intent.reduceOnly,t:{limit:{tif:'Ioc'}},c:M_live_copy_ledger_v2_3.clientOidFor(intent.intentId)}],grouping:'na'};
   let result:any;
   try { result = await sendAction(action,key as `0x${string}`,master); }
   catch (e) { return {...base,status:'UNKNOWN_WRITE_OUTCOME_CHECK_EXCHANGE_BEFORE_RETRY',raw:String(e)}; }
@@ -481,7 +491,13 @@ export async function executeLiveIoc(env: LiveCopyEnv, intent: LiveOrderIntent, 
   // A transport failure, HTTP 429 or an unfamiliar response is NOT a definitive reject.
   const definiteBatchReject=result?.status==='err' && typeof result.response==='string' &&
     /^(?:Order must have minimum value of \$10|Insufficient margin to place order|Reduce only order would increase position|Order could not immediately match|No liquidity available for market order|Price must be divisible by tick size|Order price too far from oracle)(?:[. :]|$)/i.test(result.response);
-  return {...base,status:(typeof item?.error==='string'||definiteBatchReject)?'REJECTED':'UNKNOWN_EXCHANGE_STATUS',raw:result};
+  const walletReject=result?.status==='err' && typeof result.response==='string' &&
+    /^User or API Wallet 0x[0-9a-f]{40} does not exist\.?$/i.test(result.response.trim());
+  // The returned address may be a recovered signer from a noncanonical payload.
+  // Diagnose without exposing private keys or changing the configured wallet.
+  const raw=walletReject?{...result,signer_diagnostic:{configured_api_wallet:privateKeyToAccount(key as `0x${string}`).address,
+    returned_wallet:result.response.match(/0x[0-9a-f]{40}/i)?.[0],wire_price:wirePrice,wire_size:wireSize}}:result;
+  return {...base,status:(typeof item?.error==='string'||definiteBatchReject||walletReject)?'REJECTED':'UNKNOWN_EXCHANGE_STATUS',raw};
 }
 
 }
@@ -1673,7 +1689,7 @@ export class LiveCopyControllerStage7 {
         return json(data);
       }catch(e){return json({ok:false,error:'LIVE_OVERVIEW_READ_FAILED',detail:String(e)},503);}
     }
-    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_MARKET_CLOSE',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_MARKET_CLOSE_SIGNING_FIX',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
