@@ -1,3 +1,4 @@
+// STAGE18 LOW-LOAD OVERVIEW: durable incremental history, shared rate-limit awareness, stale snapshots.
 // STAGE18 EQUITY OVERVIEW: fixed initial capital, display-only unified USDC balance; lifetime window removed.
 // STAGE18 PROPORTIONAL REDUCE + FRESH OPEN / REVERSAL + COPY RECENT EVENTS.
 // STAGE18 CLOID FALLBACK: explicit unknownOid can enter existing two-snapshot recovery; never fabricate a fill.
@@ -945,13 +946,13 @@ export class LiveCopyControllerStage7 {
   private markCache:{at:number;mids:Record<string,string>}|null=null;
   // LIVE OVERVIEW: rate-limited read-only Hyperliquid snapshot, no extra D1 writes.
   // Accounting only: never substitute unified balances into order execution checks.
-  private async overviewBalances(account:Awaited<ReturnType<typeof readLiveAccount>>){
+  private async overviewBalances(account:Awaited<ReturnType<typeof readLiveAccount>>,displayInfo?: (type:string)=>Promise<any>){
     const info=async(type:string)=>{
       const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:account.masterAccount})});
       if(!r.ok)throw Error('OVERVIEW_'+type+'_HTTP_'+r.status);
       return await r.json() as any;
     };
-    const [mode,spot]=await Promise.all([info('userAbstraction'),info('spotClearinghouseState')]);
+    const [mode,spot]=displayInfo?[await displayInfo('userAbstraction'),await displayInfo('spotClearinghouseState')]:await Promise.all([info('userAbstraction'),info('spotClearinghouseState')]);
     const number=(v:any)=>{if(v===null||v===undefined||v===''||!Number.isFinite(Number(v)))throw Error('OVERVIEW_INVALID_BALANCE');return Number(v);};
     if(!Array.isArray(spot?.balances))throw Error('OVERVIEW_INVALID_SPOT_BALANCES');
     const usdc=spot.balances.find((b:any)=>b.coin==='USDC');
@@ -974,77 +975,190 @@ export class LiveCopyControllerStage7 {
   // Display accounting only. Unified spot USDC total is the exchange-reported
   // shared trading balance; do not add overlapping perp equity or P/L to it.
   // The execution precheck deliberately retains its existing separate behavior.
-  private async displayBalances(account:Awaited<ReturnType<typeof readLiveAccount>>){
-    const b=await this.overviewBalances(account);
+  private async displayBalances(account:Awaited<ReturnType<typeof readLiveAccount>>,displayInfo?: (type:string)=>Promise<any>){
+    const b=await this.overviewBalances(account,displayInfo);
     return b.mode==='unifiedAccount'?{...b,equity:b.spotTotal,used:b.spotHold,free:b.spotTotal-b.spotHold,source:'UNIFIED_EXCHANGE_USDC_TOTAL'}:b;
   }
-  private overviewHistoryCache:{wallet:string;at:number;data:any}|null=null;
-  private async overviewHistory(account:Awaited<ReturnType<typeof readLiveAccount>>){
-    const wallet=account.masterAccount.toLowerCase(),now=Date.now();
-    if(this.overviewHistoryCache?.wallet===wallet&&now-this.overviewHistoryCache.at<60000)return this.overviewHistoryCache.data;
-    const start=this.lifetimeFundingStartMs;
-    let requests=0;const warnings:string[]=[];
-    const info=async(type:string,extra:any={})=>{
-      if(++requests>24)throw Error('OVERVIEW_HISTORY_REQUEST_BUDGET');
+  // Dashboard-only budgets: trading never waits for this read-only job.
+  private readonly OVERVIEW_INTERVAL_MS=30_000;
+  private readonly HISTORY_INTERVAL_MS=300_000;
+  private readonly HISTORY_SETTLE_MS=60_000;
+  private readonly HISTORY_WINDOW_MS=86_400_000;
+  private readonly OVERVIEW_RETRY_KEY='live_copy_v23_overview_read_retry_after';
+  private overviewInFlight=false;
+  private overviewNextAttemptAt=0;
+  private overviewPauseUntil=0;
+  private overviewLastGood:{at:number;sessionStart:number|null;data:any}|null=null;
+  private overviewModeCache:{wallet:string;at:number;mode:any}|null=null;
+  private historyStoreReady=false;
+  private overviewHistoryCache:{wallet:string;state:any}|null=null;
+  private historyNextAttemptAt=0;
+  private historyLastError='';
+  private historyStreamErrors:Record<string,string>={};
+  private historyRetryByStream:Record<string,number>={};
+  private historyReloadRequired=false;
+  private async overviewBlocked():Promise<string|null>{
+    if(this.mutationRunning||this.resetRunning||this.lifetimeAccountingBusy)return 'TRADING_BUSY';
+    const [trade,reconcile,dashboard]=await Promise.all([
+      this.state.storage.get<number>(this.RATE_KEY),
+      this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY),
+      this.state.storage.get<number>(this.OVERVIEW_RETRY_KEY)]);
+    if(this.mutationRunning||this.resetRunning||this.lifetimeAccountingBusy)return 'TRADING_BUSY';
+    const until=Math.max(trade?trade+30_000:0,reconcile?reconcile+30_000:0,dashboard||0,this.overviewPauseUntil);
+    return Date.now()<until?'RATE_BACKOFF_UNTIL:'+until:null;
+  }
+  private async overviewNote429(error:unknown){
+    if(!/HTTP_429|(?:^|\D)429(?:\D|$)/.test(String(error)))return;
+    if(Date.now()<this.overviewPauseUntil)return;
+    const until=Date.now()+120_000;
+    this.overviewPauseUntil=Math.max(this.overviewPauseUntil,until);
+    // Do not write the trading RATE_KEY. Its existing safety/backoff owns orders.
+    await this.state.storage.put(this.OVERVIEW_RETRY_KEY,this.overviewPauseUntil);
+  }
+  private async overviewInfo(wallet:string,type:string,extra:any={}){
+    const blocked=await this.overviewBlocked();if(blocked)throw Error('OVERVIEW_DEFERRED:'+blocked);
+    try{
       const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:wallet,...extra})});
-      if(!r.ok)throw Error(type+'_HTTP_'+r.status);return await r.json();
+      if(!r.ok)throw Error('OVERVIEW_'+type+'_HTTP_'+r.status);
+      return await r.json();
+    }catch(e){await this.overviewNote429(e);throw e;}
+  }
+  private async overviewDisplayInfo(wallet:string,type:string){
+    if(type==='userAbstraction'&&this.overviewModeCache?.wallet===wallet&&Date.now()-this.overviewModeCache.at<600_000)return this.overviewModeCache.mode;
+    const value=await this.overviewInfo(wallet,type);
+    if(type==='userAbstraction'&&['unifiedAccount','default','disabled','standard'].includes(value))this.overviewModeCache={wallet,at:Date.now(),mode:value};
+    return value;
+  }
+  private async overviewHistoryStore(wallet:string){
+    const db:any=this.lifetimeDb();
+    if(!this.historyStoreReady){
+      await db.prepare('CREATE TABLE IF NOT EXISTS live_copy_overview_checkpoint_v1 (wallet TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, state_json TEXT NOT NULL)').run();
+      await db.prepare('CREATE TABLE IF NOT EXISTS live_copy_overview_close_oid_v1 (wallet TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY(wallet,oid))').run();
+      this.historyStoreReady=true;
+    }
+    if(!this.historyReloadRequired&&this.overviewHistoryCache?.wallet===wallet)return {db,state:this.overviewHistoryCache.state};
+    const row=await db.prepare('SELECT state_json FROM live_copy_overview_checkpoint_v1 WHERE wallet=?').bind(wallet).first();
+    const stream=()=>({next:this.lifetimeFundingStartMs,span:this.HISTORY_WINDOW_MS,ready:false,due:0});
+    const state=row?JSON.parse(row.state_json):{
+      version:1,start:this.lifetimeFundingStartMs,fill:stream(),fund:stream(),cash:stream(),
+      gross:0,fees:0,turnover:0,fillCount:0,closeCount:0,funding:0,flow:0,withdrawalFees:0,anchors:0,
+      portfolioEquity:null,portfolioAt:null,portfolioDue:0
     };
-    const num=(x:any)=>{if(x===null||x===undefined||x===''||!Number.isFinite(Number(x)))throw Error('INVALID_HISTORY_NUMBER');return Number(x);};
-    const history=async(type:string,from:number,to:number):Promise<any[]>=>{
-      const rows=await info(type,{startTime:from,endTime:to,...(type==='userFillsByTime'?{aggregateByTime:false}:{})});
-      if(!Array.isArray(rows)||rows.some(x=>!Number.isSafeInteger(Number(x.time))||Number(x.time)<from||Number(x.time)>to))throw Error('INVALID_'+type);
-      if(rows.length<500)return rows;
-      if(from===to)throw Error('HISTORY_SAME_TIMESTAMP_LIMIT:'+type);
-      const mid=Math.floor((from+to)/2);return [...await history(type,from,mid),...await history(type,mid+1,to)];
-    };
-    let gross:number|null=null,fees:number|null=null,turnover:number|null=null,fillCount:number|null=null,closeCount:number|null=null;
-    let funding:number|null=null,flow:number|null=null,withdrawalFees:number|null=null;
-    let portfolioEquity:number|null=null,portfolioAt:number|null=null;
-    const knownCoins=new Set(account.assetMeta.map(a=>a.coin));
+    if(state.version!==1||state.start!==this.lifetimeFundingStartMs)throw Error('OVERVIEW_CHECKPOINT_BASELINE_MISMATCH');
+    for(const k of ['fill','fund','cash'])if(!Number.isSafeInteger(state[k]?.next)||state[k].next<state.start||!Number.isSafeInteger(state[k]?.span)||state[k].span<1)throw Error('OVERVIEW_INVALID_CHECKPOINT');
+    this.overviewHistoryCache={wallet,state};this.historyReloadRequired=false;return {db,state};
+  }
+  private async overviewHistory(account:Awaited<ReturnType<typeof readLiveAccount>>){
+    const wallet=account.masterAccount.toLowerCase(),now=Date.now(),start=this.lifetimeFundingStartMs;
+    let state:any=this.overviewHistoryCache?.wallet===wallet?this.overviewHistoryCache.state:null;
+    const warnings:string[]=[];
     try{
-      const raw=await history('userFillsByTime',start,now),unique=new Map<string,any>();
-      if(raw.length>=10000)warnings.push('FILL_RETENTION_LIMIT_POSSIBLE');
-      for(const f of raw){if(f.tid===undefined||f.tid===null)throw Error('FILL_ID_MISSING');const key=String(f.coin)+':'+String(f.tid);if(unique.has(key)&&JSON.stringify(unique.get(key))!==JSON.stringify(f))throw Error('CONFLICTING_FILL_ID');unique.set(key,f);}
-      let g=0,feeTotal=0,vol=0;const closes=new Set<string>();
-      for(const f of unique.values()){
-        if(!knownCoins.has(String(f.coin)))throw Error('NON_DEFAULT_PERP_OR_SPOT_FILL:'+f.coin);
-        if(String(f.feeToken||'USDC')!=='USDC')throw Error('NON_USDC_FEE:'+f.feeToken);
-        const q=num(f.sz),px=num(f.px),before=num(f.startPosition);
-        if(q<=0||px<=0||!['A','B'].includes(f.side))throw Error('INVALID_FILL');
-        g+=num(f.closedPnl);feeTotal+=num(f.fee);vol+=q*px;
-        if(before*(f.side==='B'?q:-q)<0&&f.oid!==undefined&&f.oid!==null)closes.add(String(f.oid));
+      if(now>=this.historyNextAttemptAt){
+        this.historyNextAttemptAt=now+this.OVERVIEW_INTERVAL_MS;
+        const store=await this.overviewHistoryStore(wallet);state=store.state;
+        const db=store.db;
+        const target=Date.now()-this.HISTORY_SETTLE_MS;
+        // One history/portfolio request per overview cycle (including initial backfill).
+        // Pick the least advanced due stream; after catch-up each stream waits 5 minutes.
+        const candidates=['fill','fund','cash'].filter(k=>state[k].next<=target&&state[k].due<=now&&(this.historyRetryByStream[k]||0)<=now)
+          .sort((a,b)=>state[a].due-state[b].due||state[a].next-state[b].next);
+        const key=candidates[0]||((state.fill.ready&&state.fund.ready&&state.cash.ready&&state.portfolioDue<=now&&(this.historyRetryByStream.portfolio||0)<=now)?'portfolio':null);
+        if(key){
+          const blocked=await this.overviewBlocked();if(blocked)throw Error('OVERVIEW_DEFERRED:'+blocked);
+          const next=JSON.parse(JSON.stringify(state)),newOids:string[]=[];
+          const num=(x:any)=>{if(x===null||x===undefined||x===''||!Number.isFinite(Number(x)))throw Error('INVALID_HISTORY_NUMBER');return Number(x);};
+          const knownCoins=new Set(account.assetMeta.map(a=>a.coin));
+          try{
+            if(key==='portfolio'){
+              const series=await this.overviewInfo(wallet,'portfolio');
+              const day=Array.isArray(series)?series.find((x:any)=>Array.isArray(x)&&x[0]==='day')?.[1]:null;
+              const points=Array.isArray(day?.accountValueHistory)?day.accountValueHistory:[];
+              let at:number|null=null,value:number|null=null;
+              for(const p of points){if(!Array.isArray(p)||p.length<2)continue;const t=num(p[0]),v=num(p[1]);if(t<=Date.now()&&(at===null||t>at)){at=t;value=v;}}
+              if(at===null)throw Error('PORTFOLIO_SNAPSHOT_UNAVAILABLE');
+              next.portfolioAt=at;next.portfolioEquity=value;next.portfolioDue=now+this.HISTORY_INTERVAL_MS;
+            }else{
+              const stream=next[key],from=stream.next,to=Math.min(target,from+stream.span-1);
+              const type=key==='fill'?'userFillsByTime':key==='fund'?'userFunding':'userNonFundingLedgerUpdates';
+              const rows=await this.overviewInfo(wallet,type,{startTime:from,endTime:to,...(key==='fill'?{aggregateByTime:false}:{})});
+              if(!Array.isArray(rows)||rows.some(x=>!Number.isSafeInteger(Number(x.time))||Number(x.time)<from||Number(x.time)>to))throw Error('INVALID_'+type);
+              if(rows.length>=500){
+                // Never advance a potentially truncated page. Halve the window and retry
+                // next cycle, rather than issuing a burst of recursive REST requests.
+                if(from===to)throw Error('HISTORY_SAME_TIMESTAMP_LIMIT:'+type);
+                stream.span=Math.max(1,Math.floor((to-from+1)/2));stream.due=now+this.OVERVIEW_INTERVAL_MS;
+              }else{
+                if(key==='fill'){
+                  const unique=new Map<string,any>(),closes=new Set<string>();
+                  for(const f of rows){
+                    if(f.tid===undefined||f.tid===null)throw Error('FILL_ID_MISSING');
+                    const id=String(f.coin)+':'+String(f.tid);
+                    if(unique.has(id)&&JSON.stringify(unique.get(id))!==JSON.stringify(f))throw Error('CONFLICTING_FILL_ID');unique.set(id,f);
+                  }
+                  for(const f of unique.values()){
+                    if(!knownCoins.has(String(f.coin)))throw Error('NON_DEFAULT_PERP_OR_SPOT_FILL:'+f.coin);
+                    if(String(f.feeToken||'USDC')!=='USDC')throw Error('NON_USDC_FEE:'+f.feeToken);
+                    const q=num(f.sz),px=num(f.px),before=num(f.startPosition);
+                    if(q<=0||px<=0||!['A','B'].includes(f.side))throw Error('INVALID_FILL');
+                    next.gross+=num(f.closedPnl);next.fees+=num(f.fee);next.turnover+=q*px;next.fillCount++;
+                    if(before*(f.side==='B'?q:-q)<0&&f.oid!==undefined&&f.oid!==null)closes.add(String(f.oid));
+                  }
+                  // Count unique closing OIDs across windows, not just per response.
+                  const ids=[...closes];
+                  for(let i=0;i<ids.length;i+=40){const part=ids.slice(i,i+40);
+                    const existing=await db.prepare('SELECT oid FROM live_copy_overview_close_oid_v1 WHERE wallet=? AND oid IN ('+part.map(()=>'?').join(',')+')').bind(wallet,...part).all();
+                    const seen=new Set((existing.results||[]).map((r:any)=>String(r.oid)));for(const oid of part)if(!seen.has(oid))newOids.push(oid);
+                  }
+                  next.closeCount+=newOids.length;
+                }else if(key==='fund'){
+                  for(const r of rows){if(r.delta?.type!=='funding'||!knownCoins.has(String(r.delta.coin)))throw Error('UNSUPPORTED_FUNDING');next.funding+=num(r.delta.usdc);}
+                }else{
+                  for(const r of rows){const d=r.delta||{},type=String(d.type||'unknown');
+                    if(Number(r.time)===start&&type==='send'&&String(d.destination||'').toLowerCase()===wallet&&String(d.token).toUpperCase()==='USDC'&&num(d.amount)===this.lifetimeFundingAmount){next.anchors++;continue;}
+                    if(type==='deposit')next.flow+=Math.abs(num(d.usdc));
+                    else if(type==='withdraw'){next.flow-=Math.abs(num(d.usdc));next.withdrawalFees+=Math.abs(num(d.fee??0));}
+                    else if(type==='send'&&String(d.token).toUpperCase()==='USDC'){
+                      const source=String(d.user||'').toLowerCase(),dest=String(d.destination||'').toLowerCase();
+                      if(source===wallet&&dest!==wallet)next.flow-=Math.abs(num(d.usdcValue));
+                      else if(dest===wallet&&source!==wallet)next.flow+=Math.abs(num(d.usdcValue));
+                      else if(source!==wallet||dest!==wallet)throw Error('UNCLASSIFIED_SEND');
+                      if(num(d.fee??0)!==0||num(d.nativeTokenFee??0)!==0)throw Error('SEND_FEE_REVIEW');
+                    }else throw Error('UNCLASSIFIED_LEDGER_UPDATE:'+type);
+                  }
+                }
+                stream.next=to+1;stream.span=this.HISTORY_WINDOW_MS;
+                if(to>=target){if(key==='fill'&&!stream.ready)next.retentionAtBootstrap=next.fillCount>=10000;stream.ready=true;stream.due=now+this.HISTORY_INTERVAL_MS;}
+                else stream.due=now+this.OVERVIEW_INTERVAL_MS;
+              }
+            }
+            // Atomically persist checkpoint and newly counted OIDs. A failed write never
+            // advances the cursor, and a restart reloads the durable aggregate.
+            const statements:any[]=[];
+            for(let i=0;i<newOids.length;i+=40){const part=newOids.slice(i,i+40);statements.push(db.prepare('INSERT INTO live_copy_overview_close_oid_v1(wallet,oid) VALUES '+part.map(()=>'(?,?)').join(',')).bind(...part.flatMap(oid=>[wallet,oid])));}
+            statements.push(db.prepare('INSERT INTO live_copy_overview_checkpoint_v1(wallet,updated_at,state_json) VALUES(?,?,?) ON CONFLICT(wallet) DO UPDATE SET updated_at=excluded.updated_at,state_json=excluded.state_json').bind(wallet,Date.now(),JSON.stringify(next)));
+            await db.batch(statements);
+            state=next;this.overviewHistoryCache={wallet,state};delete this.historyStreamErrors[key];delete this.historyRetryByStream[key];this.historyLastError='';
+          }catch(e){
+            // The remote commit may have succeeded even if the response was lost.
+            // Force a durable reread on the next attempt; never add a chunk twice.
+            this.historyReloadRequired=true;
+            this.historyStreamErrors[key]=String(e);this.historyLastError=String(e);
+            this.historyRetryByStream[key]=Date.now()+120_000;await this.overviewNote429(e);
+          }
+        }
       }
-      if(raw.length<10000){gross=g;fees=feeTotal;turnover=vol;fillCount=unique.size;closeCount=closes.size;}
-    }catch(e){warnings.push('FILLS:'+String(e));}
-    try{
-      const rows=await history('userFunding',start,now);let value=0;
-      for(const r of rows){if(r.delta?.type!=='funding'||!knownCoins.has(String(r.delta.coin)))throw Error('UNSUPPORTED_FUNDING');value+=num(r.delta.usdc);}
-      funding=value;
-    }catch(e){warnings.push('FUNDING:'+String(e));}
-    try{
-      const rows=await history('userNonFundingLedgerUpdates',start,now);let value=0,withdrawFees=0,anchors=0;
-      for(const r of rows){const d=r.delta||{},type=String(d.type||'unknown');
-        if(Number(r.time)===start&&type==='send'&&String(d.destination||'').toLowerCase()===wallet&&String(d.token).toUpperCase()==='USDC'&&num(d.amount)===this.lifetimeFundingAmount){anchors++;continue;}
-        if(type==='deposit')value+=Math.abs(num(d.usdc));
-        else if(type==='withdraw'){value-=Math.abs(num(d.usdc));withdrawFees+=Math.abs(num(d.fee??0));}
-        else if(type==='send'&&String(d.token).toUpperCase()==='USDC'){
-          const from=String(d.user||'').toLowerCase(),to=String(d.destination||'').toLowerCase();
-          if(from===wallet&&to!==wallet)value-=Math.abs(num(d.usdcValue));
-          else if(to===wallet&&from!==wallet)value+=Math.abs(num(d.usdcValue));
-          else if(from!==wallet||to!==wallet)throw Error('UNCLASSIFIED_SEND');
-          if(num(d.fee??0)!==0||num(d.nativeTokenFee??0)!==0)throw Error('SEND_FEE_REVIEW');
-        }else throw Error('UNCLASSIFIED_LEDGER_UPDATE:'+type);
-      }
-      if(anchors!==1)throw Error('INITIAL_FUNDING_NOT_UNIQUE');flow=value;withdrawalFees=withdrawFees;
-    }catch(e){warnings.push('CASH:'+String(e));}
-    try{
-      const series=await info('portfolio');
-      const day=Array.isArray(series)?series.find((x:any)=>Array.isArray(x)&&x[0]==='day')?.[1]:null;
-      const points=Array.isArray(day?.accountValueHistory)?day.accountValueHistory:[];
-      for(const p of points){if(!Array.isArray(p)||p.length<2)continue;const at=num(p[0]),v=num(p[1]);if(at<=Date.now()&&(portfolioAt===null||at>portfolioAt)){portfolioAt=at;portfolioEquity=v;}}
-    }catch(e){warnings.push('PORTFOLIO:'+String(e));}
-    const data={at:now,gross,fees,turnover,fillCount,closeCount,funding,flow,withdrawalFees,portfolioEquity,portfolioAt,warnings};
-    this.overviewHistoryCache={wallet,at:now,data};return data;
+    }catch(e){this.historyLastError=String(e);this.historyNextAttemptAt=Date.now()+60_000;await this.overviewNote429(e);}
+    if(this.historyLastError)warnings.push('HISTORY_LAST_ERROR:'+this.historyLastError);
+    for(const [k,v] of Object.entries(this.historyStreamErrors))warnings.push(k.toUpperCase()+':'+v);
+    const fillReady=!!state?.fill?.ready,fundReady=!!state?.fund?.ready,cashReady=!!state?.cash?.ready&&state.anchors===1;
+    if(!fillReady||!fundReady||!cashReady)warnings.push('INITIAL_HISTORY_SYNC_IN_PROGRESS_OR_INCOMPLETE');
+    if(state?.cash?.ready&&state.anchors!==1)warnings.push('INITIAL_FUNDING_NOT_UNIQUE_OR_MISSING');
+    if(state&&(state.retentionAtBootstrap||(!state.fill.ready&&state.fillCount>=10000)))warnings.push('FILL_RETENTION_LIMIT_POSSIBLE_AT_BOOTSTRAP');
+    const through=state?Math.min(state.fill.next,state.fund.next,state.cash.next)-1:null;
+    if(through!==null&&now-through>600_000)warnings.push('HISTORY_LAG');
+    return {at:through!==null&&through>=start?through:null,gross:fillReady?state.gross:null,fees:fillReady?state.fees:null,turnover:fillReady?state.turnover:null,
+      fillCount:fillReady?state.fillCount:null,closeCount:fillReady?state.closeCount:null,funding:fundReady?state.funding:null,flow:cashReady?state.flow:null,withdrawalFees:cashReady?state.withdrawalFees:null,
+      portfolioEquity:state?.portfolioEquity??null,portfolioAt:state?.portfolioAt??null,warnings};
   }
   private async entryMarginCheck(account:Awaited<ReturnType<typeof readLiveAccount>>,notional:number,leverage:number){
     const required=notional/leverage;
@@ -1881,7 +1995,7 @@ export class LiveCopyControllerStage7 {
       if(unresolved.length&&body.abandon_old_intents!==true)return json({ok:false,error:'RESET_UNRESOLVED_EXCHANGE_INTENTS',count:unresolved.length,detail:JSON.stringify(unresolvedDetails)},409);
       const stub=source.getByName?source.getByName('btc-trader-watch-v1'):source.get(source.idFromName('btc-trader-watch-v1'));
       await storage.put('live_copy_v23_reset_incomplete',true);marked=true;
-      this.liveArmAt=null;this.markCache=null;this.liveOverviewCache=null;
+      this.liveArmAt=null;this.markCache=null;this.liveOverviewCache=null;this.overviewLastGood=null;this.overviewModeCache=null;
       await storage.deleteAlarm();
       const upstream=await stub.fetch(new Request('https://trader-watch/multi/full-reset-direct-v2',{method:'POST',headers:{authorization:`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`,'content-type':'application/json'},body:JSON.stringify({confirm:body.confirm})}));
       const sourceResult:any=await upstream.json();
@@ -1909,18 +2023,24 @@ export class LiveCopyControllerStage7 {
       try{return json({ok:true,report:await this.lifetimeSaved(),suggested_start_ms:await this.lifetimeSuggestion(s)});}catch(e){return json({ok:false,error:'ACCOUNTING_READ_FAILED',detail:String(e)},503);}
     }
     if(request.method==='POST'&&path==='/accounting-rebuild'){
+      if(s.mode==='RUNNING'||this.overviewInFlight||this.mutationRunning)return json({ok:false,error:'ACCOUNTING_REBUILD_DISABLED_WHILE_TRADING_OR_OVERVIEW_BUSY'},409);
+      if(await this.overviewBlocked())return json({ok:false,error:'ACCOUNTING_RATE_BACKOFF'},429);
       if(this.lifetimeAccountingBusy)return json({ok:false,error:'ACCOUNTING_BUSY'},409);
       this.lifetimeAccountingBusy=true;
       try{return json({ok:true,report:await this.lifetimeRebuild(await request.json())});}catch(e){return json({ok:false,error:'ACCOUNTING_REBUILD_FAILED',detail:String(e)},503);}finally{this.lifetimeAccountingBusy=false;}
     }
     if(request.method==='GET'&&path==='/overview'){
-      // Strict read-only overview, cached for 30 s; no new trading or D1 activity.
+      // Read-only dashboard; order execution does not use this cache.
       const now=Date.now(),sessionStart=s.startedAt||null;
-      if(this.liveOverviewCache && this.liveOverviewCache.sessionStart===sessionStart &&
-         now-this.liveOverviewCache.at<30000)return json(this.liveOverviewCache.data);
+      const cached=this.overviewLastGood?.sessionStart===sessionStart?this.overviewLastGood:null;
+      const fallback=(reason:string)=>cached?json({...cached.data,overview_stale:true,overview_deferred_reason:reason}):json({ok:false,error:'LIVE_OVERVIEW_DEFERRED',detail:reason},503);
+      if(cached&&now-cached.at<this.OVERVIEW_INTERVAL_MS)return json(cached.data);
+      if(this.overviewInFlight||now<this.overviewNextAttemptAt)return fallback('OVERVIEW_COOLDOWN_OR_IN_FLIGHT');
+      this.overviewInFlight=true;this.overviewNextAttemptAt=now+this.OVERVIEW_INTERVAL_MS;
       try {
+        const blocked=await this.overviewBlocked();if(blocked)return fallback(blocked);
         const account=await readLiveAccount(this.env);
-        const balances=await this.displayBalances(account);
+        const balances=await this.displayBalances(account,type=>this.overviewDisplayInfo(account.masterAccount.toLowerCase(),type));
         const captured=Date.now();
         const ledger=await this.ledger();
         const h=await this.overviewHistory(account);
@@ -1954,13 +2074,15 @@ export class LiveCopyControllerStage7 {
           processed_events:Object.keys(s.seen).length,
           skipped_signals:Object.values(s.skippedCoins||{}).reduce((v,p)=>v+(p.count||0),0),
           accuracy_pct:null,session_fill_data_complete:false,
-          accounting_note:'Сделки и такси: целият USDC perp акаунт от зареждането (без OID филтър); историята не е доказано пълна. Нетото по баланс включва funding и други неразпределени разлики. Portfolio е отделна периодична снимка, не текущ баланс. '+(h.warnings.length?'История: '+h.warnings.join(' | '):''),
+          accounting_note:'Сделки и такси: целият USDC perp акаунт от зареждането (без OID филтър); историята не е доказано пълна. Нетото по баланс включва funding и други неразпределени разлики. Историята се допълва постепенно в D1; възможни са закъснели или недостъпни записи. Portfolio е отделна периодична снимка, не текущ баланс. '+(h.warnings.length?'История: '+h.warnings.join(' | '):''),
           exchange_fill_error:h.warnings.length?h.warnings.join(' | '):null};
-        this.liveOverviewCache={at:now,sessionStart,data};
+        this.liveOverviewCache={at:Date.now(),sessionStart,data};
+        this.overviewLastGood=this.liveOverviewCache;
         return json(data);
-      }catch(e){return json({ok:false,error:'LIVE_OVERVIEW_READ_FAILED',detail:String(e)},503);}
+      }catch(e){await this.overviewNote429(e);return fallback(String(e));}
+      finally{this.overviewInFlight=false;}
     }
-    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_EQUITY_OVERVIEW',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_LOW_LOAD_OVERVIEW',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -2819,11 +2941,10 @@ function renderPositions(){
 
 async function refreshOverview(force=false){
  if(overviewBusy||(!force&&Date.now()-overviewLastFetch<30000))return;
- overviewBusy=true;
+ overviewBusy=true;overviewLastFetch=Date.now();
  try{
   const o=await call('overview');
-  overviewLastFetch=Date.now();
-  positionSnapshot=o;positionSnapshotError=false;renderPositions();
+  positionSnapshot=o;positionSnapshotError=!!o.overview_stale;renderPositions();
   const v={capital:ovMoney(o.capital_reference_usd),equity:ovMoney(o.equity_usd),roi:ovPercent(o.roi_pct),pnl:ovMoney(o.account_pnl_usd),funding:ovMoney(o.funding_usd),
    free:ovMoney(o.free_margin_usd),used:ovMoney(o.used_margin_usd),gross:ovMoney(o.realized_gross_usd),
    fees:ovMoney(o.fees_usd),net:ovMoney(o.realized_net_usd),unreal:ovMoney(o.unrealized_usd),
@@ -2834,7 +2955,7 @@ async function refreshOverview(force=false){
   const diagnostic={spot:o.spot_usdc_total,hold:o.spot_usdc_hold,perp:o.perp_account_value,withdrawable:o.perp_withdrawable_usd,unreal:o.perp_unrealized_usd,expected:o.expected_equity_usd,diff:o.equity_difference_usd,portfolio:o.portfolio_account_value_usd,fillnet:o.fill_net_usd,flow:o.external_net_flow_usd,tradenet:o.balance_trade_net_usd};
   for(const [k,value] of Object.entries(diagnostic))$('diag-'+k).textContent=ovMoney(value);
   $('diag-mode').textContent='Режим: '+(o.account_mode||'—')+' · Формула: '+(o.equity_source||'—')+' · Капитал: '+(o.capital_source||'—')+(o.portfolio_snapshot_at?' · Portfolio снимка: '+new Date(o.portfolio_snapshot_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}):'');
-  $('overview-note').textContent=[o.roi_note,o.accounting_note,o.equity_source?'Баланс: '+o.equity_source+' · USDC: '+ovMoney(o.spot_usdc_total)+' · Perp: '+ovMoney(o.perp_account_value):null,'Снимка: '+new Date(o.captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}),o.history_captured_at?'История към: '+new Date(o.history_captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}):null].filter(Boolean).join(' | ');
+  $('overview-note').textContent=[o.overview_stale?'ОСТАРЕЛИ ДАННИ · '+(o.overview_deferred_reason||'изчакване'):null,o.roi_note,o.accounting_note,o.equity_source?'Баланс: '+o.equity_source+' · USDC: '+ovMoney(o.spot_usdc_total)+' · Perp: '+ovMoney(o.perp_account_value):null,'Снимка: '+new Date(o.captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}),o.history_captured_at?'История към: '+new Date(o.history_captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}):null].filter(Boolean).join(' | ');
  }catch(e){positionSnapshotError=true;renderPositions();$('overview-note').textContent='OVERVIEW: '+String(e);}
  finally{overviewBusy=false;}
 }
