@@ -1,3 +1,4 @@
+// STAGE18 MAKER FIRST V2: bounded verified source increase chain, conservative IOC remainder resizing, price rejection diagnostics.
 // STAGE18 API MONITOR + LOW LOAD DASHBOARD: REST telemetry, 60s balance/target cache, 10min ready history. No trading logic changes.
 // STAGE18 MAKER FIRST: explicit START arms ALO OPEN/ADD with one verified IOC fallback.
 // The ALO terminal receipt is committed first; a separate durable IOC child uses only the confirmed unfilled remainder.
@@ -1079,6 +1080,50 @@ const fresh=():Snapshot=>({version:2,mode:'STOPPED',sessionKind:'DRY_RUN',starte
 const json=(v:unknown,status=200)=>new Response(JSON.stringify(v),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 const finite=(v:unknown)=>typeof v==='number'&&Number.isFinite(v);
 const round=(n:number)=>Math.round(n*1e10)/1e10;
+// MAKER FIRST V2: verify a bounded, contiguous sequence of genuine new source
+// increases. A matching source snapshot alone cannot prove episode identity.
+// Never consume or advance D1 here; regular sync still owns every source row.
+type MakerTailRow={rowid:number;session_id:string;coin:string;fill_id:string;action:string;at:number;payload:string};
+function makerFallbackSourceV2(input:{rows:MakerTailRow[];session:string;coin:string;fillId:string;target:number;price:number;time:number;sourceTarget:number;startedAt:number;resumeFloor:number;now:number}){
+  const {rows,session,coin,fillId,sourceTarget,startedAt,resumeFloor,now}=input;
+  if(!Array.isArray(rows)||rows.length>100)throw Error('FALLBACK_SOURCE_BACKLOG_LIMIT');
+  if(!Number.isFinite(input.target)||Math.abs(input.target)<1e-10||!Number.isFinite(input.price)||input.price<=0||!Number.isFinite(input.time))throw Error('FALLBACK_SOURCE_ANCHOR_INVALID');
+  let target=input.target,price=input.price,time=input.time,merged=0;
+  const direction=Math.sign(target),seen=new Set<string>();
+  const same=(a:number,b:number)=>Math.abs(a-b)<=1e-7;
+  for(const row of rows){
+    if(row.session_id!==session||row.action==='SOURCE_FAST_RESUME')throw Error('FALLBACK_SOURCE_SESSION_OR_RESUME_CHANGED');
+    if(row.coin!==coin||row.fill_id===fillId)continue;
+    if(!row.fill_id||seen.has(row.fill_id))throw Error('FALLBACK_SOURCE_DUPLICATE_OR_INVALID');
+    seen.add(row.fill_id);
+    let e:any;try{e=JSON.parse(row.payload);}catch{throw Error('FALLBACK_SOURCE_BAD_PAYLOAD');}
+    if(['GAP_CLOSE','RESYNC_CLOSE','RESYNC_REVERSAL'].includes(row.action)||e?.source!=='HYPERLIQUID_PUBLIC_FILL'||e?.recovered_from_verified_skipped_fill===true)throw Error('FALLBACK_SOURCE_CHAIN_UNVERIFIED');
+    const at=Number(row.at)<1e11?Number(row.at)*1000:Number(row.at);
+    const before=e.target_before,after=e.target_after,px=e.price;
+    if(![at,before,after,px].every(v=>typeof v==='number'&&Number.isFinite(v))||px<=0||at<time||at<startedAt||at<=resumeFloor||now-at>120_000||at-now>30_000)throw Error('FALLBACK_SOURCE_EVENT_INVALID_OR_STALE');
+    if(!same(before,target))throw Error('FALLBACK_SOURCE_CHAIN_GAP');
+    // Do not open/increase on a later reduction, flat or reversal. This also
+    // prevents same-side close/reopen from being mistaken for the old episode.
+    if(Math.sign(before)!==direction||Math.sign(after)!==direction||Math.abs(after)<=Math.abs(before)+1e-10)throw Error('FALLBACK_SOURCE_REDUCTION_OR_REVERSAL');
+    target=after;price=px;time=at;merged++;
+  }
+  if(!Number.isFinite(sourceTarget)||Math.sign(sourceTarget)!==direction||!same(sourceTarget,target))throw Error('FALLBACK_SOURCE_SNAPSHOT_NOT_YET_MATCHED');
+  return {target,price,time,merged};
+}
+function makerFallbackQtyV2(input:{remaining:number;target:number;scale:number;own:number;mark:number;decimals:number;leverage:number;available:number}){
+  const {remaining,target,scale,own,mark,decimals,leverage,available}=input;
+  if(![remaining,target,scale,own,mark,leverage,available].every(Number.isFinite)||remaining<=0||scale<=0||mark<=0||leverage<1||available<0||!Number.isInteger(decimals)||decimals<0||decimals>8||Math.abs(target)<1e-10|| (own!==0&&Math.sign(own)!==Math.sign(target)))throw Error('FALLBACK_SIZING_INVALID');
+  const lot=10**decimals;
+  // Allow for IOC price movement and fees in the local budget; never enlarge
+  // the cancelled Maker remainder. Exchange remains the final margin authority.
+  const budgetPrice=mark*1.0075;
+  const targetRoom=Math.max(0,Math.abs(target)*scale-Math.abs(own));
+  const coinRoom=Math.max(0,LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD/budgetPrice-Math.abs(own));
+  const marginRoom=Math.max(0,available/(budgetPrice*(1/leverage+0.00045)));
+  const qty=Math.floor(Math.min(remaining,targetRoom,coinRoom,marginRoom)*lot+1e-9)/lot;
+  if(qty<=0||qty*mark+1e-8<LIVE_COPY_MIN_ORDER_NOTIONAL_USD)throw Error(`FALLBACK_NO_EXECUTABLE_REMAINDER; remaining=${remaining}; target_room=${targetRoom}; cap_room=${coinRoom}; margin_room=${marginRoom}; available=${available}; mark=${mark}`);
+  return {qty,targetRoom,coinRoom,marginRoom};
+}
 export class LiveCopyControllerStage7 {
   // Intentionally volatile: a DO restart/hibernation revokes LIVE permission.
   private liveArmAt:number|null=null;
@@ -1554,44 +1599,25 @@ export class LiveCopyControllerStage7 {
       const eligible=p.terminal?.reason==='POST_ONLY_WOULD_MATCH'||p.terminal?.reason==='ALO_TERMINAL_badAloPxRejected'||
         (p.terminal?.reason==='ALO_TERMINAL_canceled'&&p.cancelRequested===true);
       if(!p.fallbackEnabled||!eligible){await skip('MAKER_TERMINAL_NOT_ELIGIBLE');return;}
-      const qty=round(p.qty-parent.confirmedFillQty);
-      if(qty<=0){await skip('NO_REMAINDER');return;}
-      const fresh=()=>Number.isFinite(p.sourceTime)&&Number.isFinite(p.sourcePrice)&&Number(p.sourcePrice)>0&&
-        Date.now()-Number(p.sourceTime)<=120_000&&Number(p.sourceTime)-Date.now()<=30_000&&
+      const remaining=round(p.qty-parent.confirmedFillQty);
+      if(remaining<=0){await skip('NO_REMAINDER');return;}
+      const fresh=(time=Number(p.sourceTime),price=Number(p.sourcePrice))=>Number.isFinite(time)&&Number.isFinite(price)&&price>0&&
+        Date.now()-time<=120_000&&time-Date.now()<=30_000&&
         Date.now()-p.createdAt<=LIVE_COPY_MAKER_FALLBACK_MAX_AGE_MS;
-      let account:Awaited<ReturnType<typeof readLiveAccount>>,mark:number;
+      let account:Awaited<ReturnType<typeof readLiveAccount>>,mark:number,qty:number;
       try{
         const snap=await this.load();await this.restoreLiveArm(snap);
         if(!this.makerFallbackActive(snap)||snap.startedAt!==p.sessionStartedAt)throw Error('STOPPED_OR_SESSION_CHANGED');
         if(!fresh())throw Error('SOURCE_SIGNAL_EXPIRED');
         if(Date.now()<rateDeadline())throw Error('API_BACKOFF');
-        if(!snap.coins[p.coin]||snap.coins[p.coin].suspended)throw Error('COIN_SUSPENDED_OR_MISSING');
+        const coinState=snap.coins[p.coin];
+        if(!coinState||coinState.suspended||coinState.lastFillId!==parent.sourceFillId||Math.abs(coinState.lastWhaleTarget-p.sourceTarget)>1e-7)throw Error('COIN_SUSPENDED_OR_ANCHOR_CHANGED');
         if((await this.marketCloseTasks())[p.coin])throw Error('CLOSE_OBLIGATION_PENDING');
         if((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange')||{})[p.coin])throw Error('COIN_EXCHANGE_PENDING');
-        // Bounded local check: refuse if a newer event for this coin or a resume
-        // checkpoint is already in D1. No historical replay or table-wide scan.
         const cursor=await this.state.storage.get<{session:string;rowid:number}>('live_copy_v23_d1_cursor');
         if(!this.env.DB||!cursor)throw Error('SOURCE_CURSOR_UNAVAILABLE');
-        const tail=await this.env.DB.prepare('SELECT rowid,session_id,coin,fill_id,action FROM mc_watch_events WHERE rowid>? ORDER BY rowid ASC LIMIT 101').bind(cursor.rowid).all<{rowid:number;session_id:string;coin:string;fill_id:string;action:string}>();
-        if(!Array.isArray(tail.results)||tail.results.length>100||tail.results.some(r=>r.session_id!==cursor.session||r.action==='SOURCE_FAST_RESUME'||(r.coin===p.coin&&r.fill_id!==parent.sourceFillId)))throw Error('NEWER_SOURCE_EVENT_OR_BACKLOG');
-        account=verifiedAccount||await readLiveAccount(this.env,this.state.storage);
-        if(account.masterAccount.toLowerCase()!==p.wallet)throw Error('ACCOUNT_CHANGED');
-        const asset=account.assetMeta.find(a=>a.coin===p.coin);
-        if(!asset||asset.assetId!==p.assetId||asset.szDecimals!==p.szDecimals||!Number.isFinite(Number(asset.maxLeverage))||Number(asset.maxLeverage)<1)throw Error('ASSET_METADATA_CHANGED');
-        const own=account.positions.find(x=>x.coin===p.coin)?.qty||0;
-        assertPositionOwned(ledger,p.coin,own,p.szDecimals);
-        if(own!==0&&Math.sign(own)!==(p.side==='BUY'?1:-1))throw Error('OWN_DIRECTION_CHANGED');
-        mark=Number((await this.markMids())[p.coin]);
-        if(!Number.isFinite(mark)||mark<=0||Math.abs(mark-Number(p.sourcePrice))/mark>0.005)throw Error('STALE_SOURCE_PRICE');
-        if(Math.abs(qty*10**p.szDecimals-Math.round(qty*10**p.szDecimals))>1e-6)throw Error('REMAINDER_PRECISION');
-        if(qty*mark+1e-8<LIVE_COPY_MIN_ORDER_NOTIONAL_USD)throw Error('REMAINDER_BELOW_MINIMUM');
-        // Match the existing per-coin cap at the fresh mark. Never enlarge the
-        // original remainder to meet minimum or a changed source target.
-        if((Math.abs(own)+qty)*mark>LIVE_COPY_PER_COIN_MAX_NOTIONAL_USD+1e-8)throw Error('REMAINDER_EXCEEDS_COIN_CAP');
-        const lev=Math.min(LIVE_COPY_PREFERRED_LEVERAGE,Number(asset.maxLeverage));
-        const margin=await this.entryMarginCheck(account,qty*mark,lev);
-        if(margin.available+1e-9<margin.required)throw Error('INSUFFICIENT_FREE_MARGIN');
-        // Only on fallback: one fresh source position snapshot, no polling loop.
+        const resumeFloor=await this.state.storage.get<number>('live_copy_v23_source_resume_floor')||0;
+        // Same single fresh source snapshot as V1; no new polling loop.
         const requested=Date.now();
         const source:any=await M_live_copy_execution_v2_3.makerInfo({type:'clearinghouseState',user:M_multi_coin_watch.MC_WALLET});
         const received=Date.now();const reported=Number(source?.time);
@@ -1602,11 +1628,31 @@ export class LiveCopyControllerStage7 {
           if(typeof pos?.coin!=='string'||pos.szi===null||pos.szi===undefined||pos.szi===''||!Number.isFinite(q)||targets.has(pos.coin))throw Error('SOURCE_POSITION_INVALID');
           targets.set(pos.coin,q);
         }
-        const target=targets.get(p.coin)||0;
-        if(target===0||Math.sign(target)!==(p.side==='BUY'?1:-1)||Math.abs(target-p.sourceTarget)>1e-9)throw Error('SOURCE_TARGET_CHANGED');
+        // Inspect only the bounded tail, including target/price. A newer event is
+        // allowed only if every link is genuine, fresh, same-side increasing
+        // and the chain terminates at the independently observed live target.
+        const tail=await this.env.DB.prepare('SELECT rowid,session_id,coin,fill_id,action,at,payload FROM mc_watch_events WHERE rowid>? ORDER BY rowid ASC LIMIT 101').bind(cursor.rowid).all<MakerTailRow>();
+        const latestSource=makerFallbackSourceV2({rows:tail.results,session:cursor.session,coin:p.coin,fillId:parent.sourceFillId,target:p.sourceTarget,price:Number(p.sourcePrice),time:Number(p.sourceTime),sourceTarget:targets.get(p.coin)||0,startedAt:snap.startedAt!,resumeFloor,now:Date.now()});
+        account=verifiedAccount||await readLiveAccount(this.env,this.state.storage);
+        if(account.masterAccount.toLowerCase()!==p.wallet)throw Error('ACCOUNT_CHANGED');
+        const asset=account.assetMeta.find(a=>a.coin===p.coin);
+        if(!asset||asset.assetId!==p.assetId||asset.szDecimals!==p.szDecimals||!Number.isFinite(Number(asset.maxLeverage))||Number(asset.maxLeverage)<1)throw Error('ASSET_METADATA_CHANGED');
+        const own=account.positions.find(x=>x.coin===p.coin)?.qty||0;
+        assertPositionOwned(ledger,p.coin,own,p.szDecimals);
+        if(own!==0&&Math.sign(own)!==(p.side==='BUY'?1:-1))throw Error('OWN_DIRECTION_CHANGED');
+        mark=Number((await this.markMids())[p.coin]);
+        if(!Number.isFinite(mark)||mark<=0||Math.abs(mark-latestSource.price)/mark>0.005)throw Error(`STALE_SOURCE_PRICE; source=${latestSource.price}; mark=${mark}; diff_pct=${mark>0?100*Math.abs(mark-latestSource.price)/mark:'INVALID'}; merged=${latestSource.merged}`);
+        const lev=Math.min(LIVE_COPY_PREFERRED_LEVERAGE,Number(asset.maxLeverage));
+        // Existing conservative margin check, once; instead of all-or-nothing,
+        // clip the IOC to remaining collateral, lot precision and coin cap.
+        const margin=await this.entryMarginCheck(account,remaining*mark*1.0075,lev);
+        const sized=makerFallbackQtyV2({remaining,target:latestSource.target,scale:coinState.scale,own,mark,decimals:p.szDecimals,leverage:lev,available:margin.available});
+        qty=sized.qty;
         const latest=await this.load();
-        if(!this.makerFallbackActive(latest)||latest.startedAt!==p.sessionStartedAt||!fresh()||Date.now()<rateDeadline())throw Error('FALLBACK_NO_LONGER_AUTHORIZED_OR_FRESH');
-      }catch(e){await skip(String(e).slice(0,200));return;}
+        if(!this.makerFallbackActive(latest)||latest.startedAt!==p.sessionStartedAt||!fresh(latestSource.time,latestSource.price)||Date.now()-received>10_000||Date.now()<rateDeadline())throw Error('FALLBACK_NO_LONGER_AUTHORIZED_OR_FRESH');
+        this.audit(latest,'TAKER_FALLBACK_RECALCULATED',p.coin,`source_old=${p.sourceTarget}; source_latest=${latestSource.target}; merged=${latestSource.merged}; own=${own}; remaining=${remaining}; submit=${qty}; available_margin=${margin.available}; mark=${mark}; source_price=${latestSource.price}`);
+        await this.save(latest);
+      }catch(e){await skip(String(e).slice(0,400));return;}
       // Persist a SUBMITTING child before the single signed IOC. This is the
       // write-ahead fence: recovery never sends a child already in the ledger.
       ledger=M_live_copy_ledger_v2_3.prepareIntent(ledger,{id:childId,coin:p.coin,kind:parent.confirmedFillQty>0?'ADD':parent.kind,side:p.side,reduceOnly:false,requestedQty:qty,sourceFillId:parent.sourceFillId,makerFallbackOf:p.intentId},Date.now());
@@ -2628,7 +2674,7 @@ export class LiveCopyControllerStage7 {
       }catch(e){await this.overviewNote429(e);return fallback(String(e));}
       finally{this.overviewInFlight=false;}
     }
-    if(request.method==='GET'&&path==='/status'){const statusLedger=await this.ledger();return json({ok:true,version:'V2.3_STAGE18_MAKER_FIRST_API_MONITOR',maker_test_active:this.makerTestActive(s),maker_fallback_active:this.makerFallbackActive(s),maker_stats:this.makerStats(statusLedger),maker_pending:await this.makerPending().then(p=>p?{coin:p.coin,intentId:p.intentId,created_at:p.createdAt,next_at:p.nextAt,last_error:p.lastError||null}:null),source_health:await this.state.storage.get('live_copy_v23_source_health')||null,d1_cursor:await this.state.storage.get('live_copy_v23_d1_cursor')||null,market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys(statusLedger.intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});}
+    if(request.method==='GET'&&path==='/status'){const statusLedger=await this.ledger();return json({ok:true,version:'V2.3_STAGE18_MAKER_FIRST_V2_API_MONITOR',maker_test_active:this.makerTestActive(s),maker_fallback_active:this.makerFallbackActive(s),maker_stats:this.makerStats(statusLedger),maker_pending:await this.makerPending().then(p=>p?{coin:p.coin,intentId:p.intentId,created_at:p.createdAt,next_at:p.nextAt,last_error:p.lastError||null}:null),source_health:await this.state.storage.get('live_copy_v23_source_health')||null,d1_cursor:await this.state.storage.get('live_copy_v23_d1_cursor')||null,market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys(statusLedger.intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});}
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -2959,7 +3005,7 @@ export class LiveCopyControllerStage7 {
           const cancelable=new Set(['STALE_OR_FUTURE_WHALE_FILL','OUT_OF_ORDER_EVENT',
             'TARGET_CHAIN_GAP','INVALID_SCALE','STALE_SOURCE_PRICE']);
           if(cancelable.has(result.error)){
-            if(await this.cancelBadSignal(row.coin,row.fill_id,result.error)){
+            if(await this.cancelBadSignal(row.coin,row.fill_id,result.error==='STALE_SOURCE_PRICE'?String(result.detail||result.error).slice(0,220):result.error)){
               ignored++;cursor={session:row.session_id,rowid:row.rowid};
               await this.state.storage.put('live_copy_v23_d1_cursor',cursor);
               continue;
@@ -3247,7 +3293,7 @@ export class LiveCopyControllerStage7 {
       account=await readLiveAccount(this.env,this.state.storage);
       const mids=await this.markMids();
       markPrice=Number(mids[coin]);
-      if(!Number.isFinite(markPrice)||markPrice<=0||Math.abs(markPrice-price)/markPrice>0.005)throw Error('STALE_SOURCE_PRICE');
+      if(!Number.isFinite(markPrice)||markPrice<=0||Math.abs(markPrice-price)/markPrice>0.005)throw Error(`STALE_SOURCE_PRICE; source=${price}; mark=${markPrice}; diff_pct=${markPrice>0?100*Math.abs(markPrice-price)/markPrice:'INVALID'}`);
       assertPositionOwned(ledger,coin,account.positions.find(p=>p.coin===coin)?.qty||0,sz_decimals);
     }catch(e){
       const detail=String(e);
@@ -3463,7 +3509,7 @@ export interface LiveDashboardEnv {
 }
 const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hyperliquid LIVE COPY · Stage 18 · Full Reset</title><style>
 :root{color-scheme:dark}body{font:14px system-ui;background:#0e1624;color:#e6edf7;max-width:1250px;margin:auto;padding:18px}section{background:#172539;border:1px solid #31445d;border-radius:13px;padding:16px;margin:14px 0}h1{font-size:24px}small,.muted{color:#a8b7cb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.card{padding:14px;background:#21334b;border-radius:10px}.card b{font-size:23px;display:block;margin-top:7px}button,input{border-radius:9px;padding:11px;border:1px solid #4a5f7a;color:white;background:#254b80}button{cursor:pointer}button:disabled{opacity:.4;cursor:not-allowed}.danger{background:#842e3c}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}table{width:100%;border-collapse:collapse}td,th{padding:10px;text-align:left;border-bottom:1px solid #34465e}th{color:#a8b7cb}#message{white-space:pre-wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}</style></head><body>
-<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · MAKER FIRST · API MONITOR</small></h1><p class="muted">Stage 18 · Реална сесия · Cross 10x · $20 чисто нов вход · $10 ADD/REMOVE/REVERSAL · $60 максимум на монета. REVERSAL затваря старата позиция с MARKET CLOSE и изчаква потвърдено нулево количество преди ново натрупване. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции и ордери. Стари непотвърдени записи (над 5 минути) се изчистват само след изрично потвърждение и две актуални проверки на борсата.</p>
+<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · MAKER FIRST V2 · API MONITOR</small></h1><p class="muted">Stage 18 · Реална сесия · Cross 10x · $20 чисто нов вход · $10 ADD/REMOVE/REVERSAL · $60 максимум на монета. REVERSAL затваря старата позиция с MARKET CLOSE и изчаква потвърдено нулево количество преди ново натрупване. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции и ордери. Стари непотвърдени записи (над 5 минути) се изчистват само след изрично потвърждение и две актуални проверки на борсата.</p>
 <section><div class="bar"><input id="token" type="password" autocomplete="off" placeholder="LIVE_COPY_ADMIN_TOKEN"><button id="connect">🔗 СВЪРЖИ</button><button id="logout">ИЗХОД</button> <small>Входът се запазва за 30 дни на това устройство.</small><button id="refresh">↻ REFRESH</button><button id="sync">↻ SYNC NEW FILLS</button><button id="start">▶ START · AUTO SYNC</button><button id="stop">■ STOP</button><button id="full-reset" class="danger" disabled>FULL RESET</button><button id="all" class="danger" disabled title="Изисква STOP и разрешение за реално затваряне">CLOSE ALL · НЕАКТИВНО</button></div><p id="connection" role="status" class="muted">Връзка: НЕСВЪРЗАН</p><p class="muted">Екранът се обновява автоматично през 5 сек, когато е отворен.</p><p id="message" role="status">Въведи администраторския токен и натисни СВЪРЖИ.</p></section>
 <section><h2>LIVE COPY · OVERVIEW <small>Реален USDC акаунт · капитал $100</small></h2>
 <div class="cards">
@@ -3498,7 +3544,7 @@ const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta n
 <div class="card">Неизпълнен остатък (частични сигнали)<b id="fallback-incomplete">—</b></div>
 <div class="card">FALLBACK пропуснат / непотвърден<b id="fallback-other">—</b></div>
 <div class="card">COPY ACCURACY<b id="ov-accuracy">—</b></div>
-</div><p class="muted">MAKER FIRST: OPEN/ADD → ALO, опит за отмяна след 5 сек. Само след потвърден terminal статус: един IOC за неизпълнения остатък, ако сигналът, позициите, маржинът, минималният номинал и лимитът са валидни. STOP, 429, неизвестен статус, променена позиция или изтекъл сигнал блокират fallback. Намаляванията/затварянията и REVERSAL остават IOC. Реално пропуснати = потвърден нулев общ fill; частични и непотвърдени се отчитат отделно. Броячи за новите MAKER FIRST опити в текущия ledger, без допълнителни API заявки за статистиката. START активира режима.</p><details><summary>Диагностика на EQUITY</summary><div class="cards">
+</div><p class="muted">MAKER FIRST: OPEN/ADD → ALO, опит за отмяна след 5 сек. Само след потвърден terminal статус: един IOC за неизпълнения остатък, ако сигналът, позициите, маржинът, минималният номинал и лимитът са валидни. V2: допуска доказани последователни увеличения в същата посока, с актуална цел и цена; намалява остатъка при ограничен маржин/лимит. STOP, 429, неизвестен статус, намаляване/обръщане, прекъсната верига или изтекъл сигнал блокират fallback. Намаляванията/затварянията и REVERSAL остават IOC. Реално пропуснати = потвърден нулев общ fill; частични и непотвърдени се отчитат отделно. Броячи за новите MAKER FIRST опити в текущия ledger, без допълнителни API заявки за статистиката. START активира режима.</p><details><summary>Диагностика на EQUITY</summary><div class="cards">
 <div class="card">Spot USDC total<b id="diag-spot">—</b></div>
 <div class="card">Spot USDC hold<b id="diag-hold">—</b></div>
 <div class="card">Perp account value<b id="diag-perp">—</b></div>
