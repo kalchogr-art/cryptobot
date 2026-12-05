@@ -85,7 +85,7 @@ async function hlMeasuredJson(r:Response){return hlMeasureParsed(r,await r.json(
 // OPEN sizing: start with $2 margin, but ALWAYS meet the $10.40 minimum order notional.
 // Required margin = max($2, $10.40 / selected coin leverage).
 // Examples: 10x => $20 notional / $2 margin; 5x => $10.40 / $2.08; 3x => $10.40 / $3.47.
-const LIVE_COPY_MAKER_TEST = true; // arms only on an explicit NEW LIVE START, not on deploy
+const LIVE_COPY_MAKER_TEST = false; // arms only on an explicit NEW LIVE START, not on deploy
 const LIVE_COPY_MAKER_WAIT_MS = 5_000;
 const LIVE_COPY_FALLBACK_RETRY_MS = 10_000; // earliest retry on regular sync, within original 30s deadline
 const LIVE_COPY_MAKER_FALLBACK_MAX_AGE_MS = 30_000;
