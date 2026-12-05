@@ -1,3 +1,5 @@
+// STAGE18 FAST RESUME: skip stale fill history, checkpoint current target snapshot, never replay historical orders.
+// STAGE18 SOURCE RATE RECOVERY: prioritize fill pages, persistent bounded retry, suppress auxiliary REST while catching up.
 // STAGE18 SOURCE RESUME: bounded fill windows, source alarm recovery, idle health diagnostics.
 // STAGE18 RATE SAFE: unified metadata cache, durable rate backoff, coin-local metadata rejection.
 // STAGE18 LOW-LOAD OVERVIEW: durable incremental history, shared rate-limit awareness, stale snapshots.
@@ -11,6 +13,7 @@
 // OPEN sizing: start with $2 margin, but ALWAYS meet the $10.40 minimum order notional.
 // Required margin = max($2, $10.40 / selected coin leverage).
 // Examples: 10x => $20 notional / $2 margin; 5x => $10.40 / $2.08; 3x => $10.40 / $3.47.
+const LIVE_COPY_FAST_RESUME_AFTER_MS = 120_000; // abandon stale source history, not real exchange ownership
 const LIVE_COPY_BASE_ENTRY_MARGIN_USD = 2;
 const LIVE_COPY_PREFERRED_LEVERAGE = 10; // selected leverage = min(10, coin's Hyperliquid maxLeverage)
 const LIVE_COPY_LEVERAGE_MODE = 'cross' as const;
@@ -970,7 +973,7 @@ namespace M_live_copy_controller_v2_3_stage15 {
 type Env=LiveCopyEnv & {LIVE_COPY_LEVERAGE_VERIFIED?:string;LIVE_COPY_AUTO_EXECUTION_ENABLED?:string;LIVE_COPY_ADMIN_TOKEN?:string;DB?:{prepare(sql:string):{bind(...args:any[]):{first<T>():Promise<T|null>;all<T>():Promise<{results:T[]}>}}}};
 type Storage={get<T>(key:string):Promise<T|undefined>;put(key:string,value:unknown):Promise<void>;setAlarm?(when:number):Promise<void>;deleteAlarm?():Promise<void>;list?<T>(options:{prefix:string;limit?:number}):Promise<Map<string,T>>;delete?(key:string|string[]):Promise<unknown>};
 type State={storage:Storage};
-type Coin=CopyCoinState & {lastWhaleTarget:number;lastPrice:number;lastEventAt:number;episode:number;needsSourceRebase?:boolean;reversalAccumulating?:boolean};
+type Coin=CopyCoinState & {lastWhaleTarget:number;lastPrice:number;lastEventAt:number;episode:number;needsSourceRebase?:boolean;reversalAccumulating?:boolean;fastResumeNeedsAnchor?:boolean};
 type Snapshot={version:2;mode:'STOPPED'|'RUNNING';sessionKind?:'DRY_RUN'|'LIVE';startedAt:number|null;coins:Record<string,Coin>;seen:Record<string,number>;recent:{at:number;kind:string;coin?:string;detail?:string}[];skippedCoins?:Record<string,{at:number;kind:string;reason:string;count:number}>};
 type CloseTask={coin:string;sourceTarget:number;sourcePrice:number;sourceTime:number;sourceFillId:string;scale:number;episode:number;lastAttempt:number;attempts:number};
 const CLOSE_TASKS_KEY='live_copy_v23_market_close_tasks';
@@ -1939,6 +1942,45 @@ export class LiveCopyControllerStage7 {
   }
 
   // Alarms are serialized by the Durable Object. Never overwrite fresh state from /sync.
+  private async applyLatestSourceResume(cursor:{session:string;rowid:number},observed?:{rowid:number;session_id:string;fill_id:string;at:number;payload:string}){
+    const row=observed??await this.env.DB!.prepare("SELECT rowid,session_id,fill_id,at,payload FROM mc_watch_events WHERE action='SOURCE_FAST_RESUME' ORDER BY at DESC LIMIT 1").bind().first<{rowid:number;session_id:string;fill_id:string;at:number;payload:string}>();
+    if(!row||row.rowid<=cursor.rowid)return cursor;
+    // Never splice a different watcher session into a live ownership chain.
+    if(cursor.session&&cursor.session!==row.session_id)return cursor;
+    const cp=JSON.parse(row.payload);
+    if(cp?.source!=='CURRENT_TARGET_SNAPSHOT_NOT_A_FILL'||cp.id!==row.fill_id||cp.at!==row.at||!cp.targets||typeof cp.targets!=='object'||Array.isArray(cp.targets)||!Number.isFinite(row.at)||row.at>Date.now()+30_000||Object.values(cp.targets).some(v=>typeof v!=='number'||!Number.isFinite(v)))throw Error('INVALID_SOURCE_FAST_RESUME_CHECKPOINT');
+    const snap=await this.load();const ledger=await this.ledger();const tasks=await this.marketCloseTasks();
+    const current=Date.now()-row.at<=LIVE_COPY_FAST_RESUME_AFTER_MS;
+    const unresolvedCoins=new Set(Object.values(ledger.intents).filter(i=>['PREPARED','SUBMITTING','UNKNOWN','PARTIAL'].includes(i.status)).map(i=>i.coin));
+    for(const [coin,owned] of Object.entries(snap.coins)){
+      const qty=ledger.confirmedByCoin[coin]||0;
+      // Discard the old copy target, not a position, intent or ownership record.
+      owned.needsSourceRebase=true;owned.fastResumeNeedsAnchor=true;owned.reversalAccumulating=false;
+      if(!current||ledger.suspendedCoins[coin]||Math.abs(qty)<1e-9)continue;
+      const target=Object.prototype.hasOwnProperty.call(cp.targets,coin)?Number(cp.targets[coin]):0;
+      if(Math.abs(target)>1e-10&&Math.sign(qty)===Math.sign(target)){
+        if(unresolvedCoins.has(coin))continue;
+        owned.scale=Math.abs(qty/target);owned.anchorTargetQty=target;owned.lastWhaleTarget=target;owned.lastEventAt=row.at;
+        // Next fresh fill still revalidates the anchor; no order from a snapshot.
+      }else if(this.liveAuthorized(snap)&&Number.isFinite(owned.scale)&&owned.scale>0){
+        const previous=tasks[coin];
+        if(!previous||previous.sourceTime<=row.at){
+          tasks[coin]={coin,sourceTarget:0,sourcePrice:owned.lastPrice,sourceTime:row.at,sourceFillId:row.fill_id,scale:previous?.scale??owned.scale,episode:previous?.episode??owned.episode,lastAttempt:previous?.lastAttempt??0,attempts:previous?.attempts??0};
+          this.audit(snap,'FAST_RESUME_OWNED_CLOSE_QUEUED',coin,'Source now flat or opposite; reduce-only; exchange ownership verification required');
+        }
+      }
+    }
+    // Keep all outstanding close obligations but suppress reversal entries
+    // based on source events preceding the new snapshot boundary.
+    for(const task of Object.values(tasks))if(task.sourceTime<=row.at)task.sourceTarget=0;
+    await this.state.storage.put(CLOSE_TASKS_KEY,tasks);
+    this.audit(snap,'SOURCE_FAST_RESUME_APPLIED',undefined,`skipped_rowids=${Math.max(0,row.rowid-cursor.rowid-1)}; boundary=${row.at}; snapshot_fresh=${current}; no historical order replay`);
+    await this.save(snap);
+    const next={session:row.session_id,rowid:row.rowid};
+    await this.state.storage.put('live_copy_v23_source_resume_floor',row.at);
+    await this.state.storage.put('live_copy_v23_d1_cursor',next);
+    return next;
+  }
   private async checkIdleSource(cursor:{session:string;rowid:number}){
     const key='live_copy_v23_source_health';
     const previous=await this.state.storage.get<any>(key);
@@ -1957,7 +1999,7 @@ export class LiveCopyControllerStage7 {
       health.status=(!head&&cursor.rowid>0)|| (head&&head.rowid<cursor.rowid)?'D1_CURSOR_AHEAD':
         w?.session_id&&cursor.session&&w.session_id!==cursor.session?'WATCHER_SESSION_CHANGED':
         w?.active===false?'WATCHER_STOPPED':w?.alarm_rearmed?'WATCHER_ALARM_REARMED':
-        w?.last_error?'WATCHER_POLL_ERROR':w?.active&&(!w.last_poll||Date.now()-w.last_poll>90_000)?'WATCHER_POLL_STALE':
+        w?.retry_after>Date.now()?'WATCHER_RATE_BACKOFF':w?.last_error?'WATCHER_POLL_ERROR':w?.active&&(!w.last_poll||Date.now()-w.last_poll>90_000)?'WATCHER_POLL_STALE':
         w?.scan_lag_ms>120_000?'WATCHER_CATCHING_UP':health.watcher_error?'WATCHER_HEALTH_UNAVAILABLE':
         head&&Date.now()-Number(head.at)*(Number(head.at)<1e11?1000:1)>120_000?'SOURCE_NO_RECENT_ROWS':'IDLE_NO_NEW_ROWS';
     }catch(e){health.status='SOURCE_HEALTH_CHECK_FAILED';health.error=String(e).slice(0,200);}
@@ -2167,7 +2209,7 @@ export class LiveCopyControllerStage7 {
       }catch(e){await this.overviewNote429(e);return fallback(String(e));}
       finally{this.overviewInFlight=false;}
     }
-    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_SOURCE_RESUME',source_health:await this.state.storage.get('live_copy_v23_source_health')||null,d1_cursor:await this.state.storage.get('live_copy_v23_d1_cursor')||null,market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_FAST_RESUME',source_health:await this.state.storage.get('live_copy_v23_source_health')||null,d1_cursor:await this.state.storage.get('live_copy_v23_d1_cursor')||null,market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -2366,6 +2408,7 @@ export class LiveCopyControllerStage7 {
         await this.state.storage.put('live_copy_v23_d1_cursor',cursor);
         return json({ok:true,bootstrapped:true,session:cursor.session,rowid:cursor.rowid,processed:0,trading_enabled:this.liveEnabled()});
       }
+      cursor=await this.applyLatestSourceResume(cursor);
       await this.reconcileIsolatedCoins();
       const closeRetryAfter=Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0,await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0);
       if(Date.now()<closeRetryAfter)return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:closeRetryAfter,processed:0,ignored:0,cursor});
@@ -2396,15 +2439,22 @@ export class LiveCopyControllerStage7 {
       }
       const precisions=new Map<string,number>(universe.map(a=>[a.name,a.szDecimals]));
       let processed=0,ignored=0;let failure:any=null;
+      const resumeFloor=await this.state.storage.get<number>('live_copy_v23_source_resume_floor')||0;
       for(const row of rows.results||[]){
         if(Date.now()<rateDeadline()){
           await this.persistRateBackoff();
           return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:rateDeadline(),processed,ignored,cursor,has_more:true});
         }
+        // The watcher may publish a checkpoint between our head lookup and this
+        // row query. Handle it before freshness filtering; never skip its rebase.
+        if(row.action==='SOURCE_FAST_RESUME'&&(!cursor.session||cursor.session===row.session_id)){
+          cursor=await this.applyLatestSourceResume(cursor,row);ignored++;
+          return json({ok:true,trading_enabled:this.liveAuthorized(await this.load()),processed,ignored,cursor,has_more:true});
+        }
         // A delayed D1 insert may have a NEW rowid but an OLD source timestamp.
         // Fresh sessions must never execute a fill that happened before START.
         const sourceAt=Number(row.at)<1e11?Number(row.at)*1000:Number(row.at);
-        if(s.startedAt && (!Number.isFinite(sourceAt)||sourceAt<s.startedAt)){
+        if(!Number.isFinite(sourceAt)||sourceAt<=resumeFloor||(s.startedAt&&sourceAt<s.startedAt)){
           ignored++;cursor={session:row.session_id,rowid:row.rowid};
           await this.state.storage.put('live_copy_v23_d1_cursor',cursor);
           continue;
@@ -2416,7 +2466,7 @@ export class LiveCopyControllerStage7 {
         // public Hyperliquid fill can be forwarded to the copy controller.
         // SKIPPED is deliberately NOT excluded: it may mean the *virtual*
         // simulation lacked margin, even though the whale fill is genuine.
-        const nonFillActions=new Set(['GAP_CLOSE','RESYNC_CLOSE','RESYNC_REVERSAL']);
+        const nonFillActions=new Set(['GAP_CLOSE','RESYNC_CLOSE','RESYNC_REVERSAL','SOURCE_FAST_RESUME']);
         if(!row.fill_id || typeof row.fill_id!=='string' || !row.session_id) {failure={error:'INVALID_D1_FILL_ID',rowid:row.rowid};break;}
         if(nonFillActions.has(row.action)||e?.source!=='HYPERLIQUID_PUBLIC_FILL'||e?.recovered_from_verified_skipped_fill===true){
           ignored++;cursor={session:row.session_id,rowid:row.rowid};
@@ -2653,6 +2703,10 @@ export class LiveCopyControllerStage7 {
         // fresh fill is planned against the CURRENT source target instead.
         // Opposite-side source changes are handled as a close/reversal below.
         old.anchorTargetQty=whale_before_qty;
+        if(old.fastResumeNeedsAnchor&&Math.abs(whale_before_qty)>1e-10&&Math.sign(actual)===Math.sign(whale_before_qty)){
+          old.scale=Math.abs(actual/whale_before_qty);
+          this.audit(s,'FAST_RESUME_FRESH_ANCHOR',coin,`owned=${actual}; source_before=${whale_before_qty}; scale=${old.scale}`);
+        }
         this.audit(s,'COIN_TARGET_CATCHUP',coin,
           `confirmed_qty=${actual}; preserved_scale=${old.scale}; source_before=${whale_before_qty}`);
       }else if(Math.abs(whale_before_qty)>1e-10&&!old.reversalAccumulating&&
@@ -2669,7 +2723,7 @@ export class LiveCopyControllerStage7 {
       old.confirmedOwnQty=actual;
       old.lastWhaleTarget=whale_before_qty;
       old.lastEventAt=time;
-      old.needsSourceRebase=false;
+      old.needsSourceRebase=false;old.fastResumeNeedsAnchor=false;
       this.audit(s,'COIN_SOURCE_REBASED',coin,`confirmed_qty=${actual}; source_before=${whale_before_qty}`);
     }
     if(old&&time<old.lastEventAt)return json({ok:false,error:'OUT_OF_ORDER_EVENT'},409);
@@ -3163,9 +3217,18 @@ type PreLiveState={cash:number;positions:Record<string,PreLivePosition>;ignored:
 function newPreLive():PreLiveState{return{cash:INITIAL,positions:{},ignored:{},gross:0,fees:0,turnover:0,executed:0,deferredAdds:0,deferredReductions:0,blockedMargin:0,closed:0,wins:0,losses:0,delayMsTotal:0,delaySamples:0,events:0};}
 // Quantity precision is sourced from Hyperliquid metadata when available.
 // Missing precision blocks shadow execution rather than pretending an order is valid.
-type Session={fillScanNextMs?:number;fillScanWindowMs?:number;fillRetryAfter?:number;lastFillPoll?:number;preLive?:PreLiveState;preLive2?:PreLiveState;szDecimals?:Record<string,number>;id:string;active:boolean;started:number;cursor:number;cash:number;initial:number;positions:Record<string,Position>;baseline:Record<string,number>;ignored:Record<string,boolean>;lastPrice:Record<string,number>;fills:number;skipped:number;turnover:number;fees:number;gross:number;closed:number;wins:number;losses:number;errors:string[];lastPoll:number;lastError:string|null;orders?:Record<string,WatchOrder>;ordersLastPoll?:number;ordersLastError?:string|null;orderChanges?:number;accuracyEligible?:number;accuracyMatched?:number;accuracyGaps?:number;makerFills?:number;takerFills?:number;unknownFills?:number;mirrorOrders?:Record<string,MirrorOrder>;mirrorMatches?:number;mirrorUnmatched?:number;mirrorFills?:MirrorFill[];mirrorScale?:Record<string,number>;mirrorPositions?:Record<string,MirrorPosition>;mirrorRealized?:number;mirrorFees?:number;gapPending?:Record<string,{tradeId:string;fillId:string;at:number;coin:string;price:number;position:Position;record:any}>;};
+type SourceResumeCheckpoint={at:number;from:number;id:string;targets:Record<string,number>;discarded_virtual_coins:string[]};
+type Session={fastResumeFloor?:number;fastResumeCount?:number;fastResumeLast?:SourceResumeCheckpoint;fastResumePending?:SourceResumeCheckpoint;fillRateFailures?:number;fillLastEndpoint?:string;fillAuxError?:string|null;fillLastMidsPoll?:number;fillScanNextMs?:number;fillScanWindowMs?:number;fillRetryAfter?:number;lastFillPoll?:number;preLive?:PreLiveState;preLive2?:PreLiveState;szDecimals?:Record<string,number>;id:string;active:boolean;started:number;cursor:number;cash:number;initial:number;positions:Record<string,Position>;baseline:Record<string,number>;ignored:Record<string,boolean>;lastPrice:Record<string,number>;fills:number;skipped:number;turnover:number;fees:number;gross:number;closed:number;wins:number;losses:number;errors:string[];lastPoll:number;lastError:string|null;orders?:Record<string,WatchOrder>;ordersLastPoll?:number;ordersLastError?:string|null;orderChanges?:number;accuracyEligible?:number;accuracyMatched?:number;accuracyGaps?:number;makerFills?:number;takerFills?:number;unknownFills?:number;mirrorOrders?:Record<string,MirrorOrder>;mirrorMatches?:number;mirrorUnmatched?:number;mirrorFills?:MirrorFill[];mirrorScale?:Record<string,number>;mirrorPositions?:Record<string,MirrorPosition>;mirrorRealized?:number;mirrorFees?:number;gapPending?:Record<string,{tradeId:string;fillId:string;at:number;coin:string;price:number;position:Position;record:any}>;};
 function fresh():Session{return{id:'MC-'+Date.now(),active:false,started:Date.now(),cursor:Date.now(),cash:INITIAL,initial:INITIAL,positions:{},baseline:{},ignored:{},lastPrice:{},fills:0,skipped:0,turnover:0,fees:0,gross:0,closed:0,wins:0,losses:0,errors:[],lastPoll:0,lastError:null,orders:{},ordersLastPoll:0,ordersLastError:null,orderChanges:0,accuracyEligible:0,accuracyMatched:0,accuracyGaps:0,makerFills:0,takerFills:0,unknownFills:0,mirrorOrders:{},mirrorMatches:0,mirrorUnmatched:0,mirrorFills:[],mirrorScale:{},mirrorPositions:{},mirrorRealized:0,mirrorFees:0,preLive:newPreLive(),preLive2:newPreLive(),szDecimals:{}};}
-async function info(body:any){const r=await fetch(INFO,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});if(!r.ok)throw Error('HL_HTTP_'+r.status);return r.json() as Promise<any>;}
+async function info(body:any){
+  const r=await fetch(INFO,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok){const e:any=Error('HL_HTTP_'+r.status);const h=r.headers.get('Retry-After');if(h){const n=Number(h);e.retryMs=Number.isFinite(n)?Math.max(0,n*1000):Math.max(0,Date.parse(h)-Date.now());}throw e;}
+  return r.json() as Promise<any>;
+}
+function watchRateDelayMs(failures:number,retryMs?:number):number {
+  const bounded=90_000*2**Math.max(0,Math.min(3,failures-1));
+  return Math.max(Math.min(600_000,bounded),Number.isFinite(retryMs)?Math.max(0,retryMs!):0);
+}
 const inFlightPolls=new WeakMap<object,Promise<void>>();
 export class MultiCoinEngine {
   constructor(private storage:any,private db:any){}
@@ -3186,6 +3249,7 @@ export class MultiCoinEngine {
   async tables(){if(!this.db)throw Error('D1_BINDING_MISSING');
     await this.db.prepare(`CREATE TABLE IF NOT EXISTS mc_watch_events (session_id TEXT NOT NULL, fill_id TEXT NOT NULL, at INTEGER NOT NULL, coin TEXT NOT NULL, action TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id,fill_id))`).run();
     await this.db.prepare(`CREATE INDEX IF NOT EXISTS mc_watch_events_at ON mc_watch_events(session_id,at DESC)`).run();
+    await this.db.prepare(`CREATE INDEX IF NOT EXISTS mc_watch_resume_at ON mc_watch_events(at DESC) WHERE action='SOURCE_FAST_RESUME'`).run();
     await this.db.prepare(`CREATE TABLE IF NOT EXISTS mc_watch_closed (session_id TEXT NOT NULL, trade_id TEXT NOT NULL, coin TEXT NOT NULL, direction TEXT NOT NULL, opened INTEGER NOT NULL, closed INTEGER NOT NULL, entry REAL NOT NULL, exit REAL NOT NULL, gross REAL NOT NULL, fees REAL NOT NULL, net REAL NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id,trade_id))`).run();
     await this.db.prepare(`CREATE TABLE IF NOT EXISTS mc_watch_order_events (session_id TEXT NOT NULL, event_id TEXT NOT NULL, at INTEGER NOT NULL, oid TEXT NOT NULL, coin TEXT NOT NULL, action TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id,event_id))`).run();
     await this.db.prepare(`CREATE INDEX IF NOT EXISTS mc_watch_order_events_at ON mc_watch_order_events(session_id,at DESC)`).run();
@@ -3253,9 +3317,13 @@ export class MultiCoinEngine {
   }
   async start(){await this.tables();let s=await this.get();if(s?.active)return this.status();if(!s)s=fresh();
     // First start, or resumption: snapshot existing target positions to prevent copying inherited exposure.
-    const state:any=await info({type:'clearinghouseState',user:MC_WALLET});
-    const existing:Record<string,number>={};for(const x of state.assetPositions||[]){const p=x.position||{};existing[p.coin]=asNum(p.szi);}
-    if(s.fills===0&&Object.keys(s.positions).length===0){s.baseline=existing;s.ignored=Object.fromEntries(Object.entries(existing).filter(([,q])=>sign(q)!==0).map(([c])=>[c,true]));s.started=Date.now();s.cursor=s.started;s.fillScanNextMs=s.started;s.fillScanWindowMs=undefined;s.fillRetryAfter=undefined;}
+    if(s.fills===0&&Object.keys(s.positions).length===0&&!s.fastResumePending&&!s.fastResumeCount){
+      const state:any=await info({type:'clearinghouseState',user:MC_WALLET});
+      if(!Array.isArray(state?.assetPositions))throw Error('INVALID_INITIAL_SOURCE_SNAPSHOT');
+      const existing:Record<string,number>={};for(const x of state.assetPositions){const p=x.position||{};existing[p.coin]=asNum(p.szi);}
+      s.baseline=existing;s.ignored=Object.fromEntries(Object.entries(existing).filter(([,q])=>sign(q)!==0).map(([c])=>[c,true]));s.started=Date.now();s.cursor=s.started;s.fillScanNextMs=s.started;s.fillScanWindowMs=undefined;s.fillRetryAfter=undefined;
+    }
+    // Existing sessions use the polling fast-resume branch if stale; no duplicate snapshot.
     s.active=true;s.lastError=null;await this.put(s);return this.status();
   }
   async stop(){const s=await this.get();if(!s)return{ok:true,active:false};s.active=false;await this.put(s);return this.status();}
@@ -3545,16 +3613,62 @@ export class MultiCoinEngine {
     const run=this.pollCore();inFlightPolls.set(this.storage,run);
     try{await run;}finally{if(inFlightPolls.get(this.storage)===run)inFlightPolls.delete(this.storage);}
   }
+  private async publishFastResume(s:Session){
+    const cp=s.fastResumePending;if(!cp)return;
+    const r=await this.db.prepare(`INSERT OR IGNORE INTO mc_watch_events(session_id,fill_id,at,coin,action,payload) VALUES(?,?,?,?,?,?)`)
+      .bind(s.id,cp.id,cp.at,'SYSTEM','SOURCE_FAST_RESUME',JSON.stringify({source:'CURRENT_TARGET_SNAPSHOT_NOT_A_FILL',...cp})).run();
+    if(!r?.success)throw Error('SOURCE_FAST_RESUME_D1_WRITE_FAILED');
+    delete s.fastResumePending;await this.put(s);
+  }
+  private async fastResume(s:Session,from:number){
+    // One inexpensive state request replaces hours of paginated historic fills.
+    s.fillLastEndpoint='clearinghouseState';
+    const requested=Date.now();const raw:any=await info({type:'clearinghouseState',user:MC_WALLET});
+    const received=Date.now();
+    if(!Array.isArray(raw?.assetPositions))throw Error('SOURCE_FAST_RESUME_INVALID_POSITIONS');
+    const reported=Number(raw.time);
+    // Some deployments omit time. Receipt-time boundary deliberately drops the
+    // in-flight interval rather than risk replaying a fill included in the snapshot.
+    const at=Number.isFinite(reported)&&reported>0?reported:received;
+    if(at<requested-30_000||at>received+1_000||at<=from||received-at>30_000)throw Error('SOURCE_FAST_RESUME_STALE_SNAPSHOT');
+    const targets:Record<string,number>={};
+    for(const entry of raw.assetPositions){const p=entry?.position;const c=p?.coin;const q=Number(p?.szi);
+      if(typeof c!=='string'||!c||p?.szi===null||p?.szi===undefined||p?.szi===''||!Number.isFinite(q)||Object.prototype.hasOwnProperty.call(targets,c))throw Error('SOURCE_FAST_RESUME_INVALID_POSITION');
+      targets[c]=q;
+    }
+    const discarded:string[]=[];
+    // Keep virtual historical totals and same-side positions. Do not invent a
+    // virtual realized trade for an episode whose closing fills were skipped.
+    // Archive discontinuous positions separately; statistics remain gap-marked.
+    const archived:Record<string,Position>={};
+    for(const [c,p] of Object.entries(s.positions)){
+      const target=targets[c]||0;
+      if(sign(target)===sign(p.targetQty)&&sign(target)!==0){p.targetQty=target;}
+      else{archived[c]=p;discarded.push(c);delete s.positions[c];}
+    }
+    if(discarded.length)await this.storage.put('mcFastResumeArchive:'+s.id+':'+at,archived);
+    s.baseline={...targets};s.ignored=Object.fromEntries(Object.entries(targets).filter(([c,q])=>sign(q)!==0&&!s.positions[c]).map(([c])=>[c,true]));
+    const cp:SourceResumeCheckpoint={at,from,id:'FAST_RESUME:'+at,targets,discarded_virtual_coins:discarded};
+    s.fastResumeFloor=at;s.fastResumeCount=(s.fastResumeCount||0)+1;s.fastResumeLast=cp;s.fastResumePending=cp;
+    s.cursor=at;s.fillScanNextMs=at+1;s.fillScanWindowMs=300_000;s.lastFillPoll=received;s.lastPoll=received;s.lastError=null;s.fillRetryAfter=0;s.fillRateFailures=0;
+    s.errors.push(new Date(at).toISOString()+' SOURCE_FAST_RESUME historical interval skipped; virtual statistics discontinuous');s.errors=s.errors.slice(-30);
+    await this.put(s);await this.publishFastResume(s);
+  }
   private async pollCore(){const s=await this.get();if(!s?.active)return;if(Date.now()<(s.fillRetryAfter||0))return;try{
       await this.tables();
       await this.flushGapPending(s);
+      // Publish a committed resume before requesting or logging any newer fills.
+      if(s.fastResumePending){await this.publishFastResume(s);return;}
+      const scanAnchor=Math.max(s.started,s.fillScanNextMs??s.cursor,s.fastResumeFloor??0);
+      if(Date.now()-scanAnchor>LIVE_COPY_FAST_RESUME_AFTER_MS){await this.fastResume(s,scanAnchor);return;}
       await this.reconcileLegacyGap(s);
       if(!Object.keys(s.szDecimals||{}).length){
+        s.fillLastEndpoint='meta';
         const meta:any=await info({type:'meta'});
         s.szDecimals=Object.fromEntries((meta.universe||[]).filter((x:any)=>Number.isInteger(x.szDecimals)).map((x:any)=>[x.name,x.szDecimals]));
       }
-      // Observe orders first so fills in the same polling cycle can match by oid.
-      try{if(Date.now()-(s.ordersLastPoll||0)>=30_000)await this.watchOrders(s);}catch(e){if(/HL_HTTP_429/.test(String(e)))throw e;s.errors.push(new Date().toISOString()+' ORDERS '+String(e));s.errors=s.errors.slice(-30);}
+      // Fills are the authoritative source of COPY events. Order mirror is disabled.
+      // Do not spend REST weight on an order snapshot before a fill scan.
       // V1.3.6: fetch a deeper bounded history so rapid partial fills missed by
       // earlier polls can be reconstructed before advancing the virtual ledger.
       // Existing SKIPPED records remain immutable audit records: do not silently
@@ -3562,18 +3676,19 @@ export class MultiCoinEngine {
       // Only move the scan watermark after a complete time window has been processed.
       // A dense window is reduced on the next alarm; never repeatedly request a capped history page.
       const scanNow=Date.now();
-      const next=Math.max(s.started,s.fillScanNextMs??(s.cursor-30*60*1000));
+      const next=Math.max(s.started,s.fillScanNextMs??s.cursor,(s.fastResumeFloor??0)+1);
       const windowMs=Math.max(1,Math.min(5*60_000,s.fillScanWindowMs||5*60_000));
       const overlap=next>=scanNow-60_000?Math.min(30_000,Math.floor(windowMs/4)):0;
-      const from=Math.max(s.started,Math.min(next,scanNow)-overlap);
+      const from=Math.max(s.started,(s.fastResumeFloor??0)+1,Math.min(next,scanNow)-overlap);
+      if(from>scanNow)return;
       const end=Math.min(scanNow,Math.max(next,from+windowMs-1));
+      s.fillLastEndpoint='userFillsByTime';
       const fills:any=await info({type:'userFillsByTime',user:MC_WALLET,startTime:from,endTime:end,aggregateByTime:false});
       if(!Array.isArray(fills))throw Error('UNEXPECTED_FILLS_RESPONSE');
       if(fills.length>=1900){
-        s.fillScanNextMs=next;
-        s.fillScanWindowMs=Math.max(1,Math.floor(windowMs/2));
-        if(windowMs===1)s.fillRetryAfter=Date.now()+60_000;
-        throw Error(windowMs===1?'SOURCE_FILL_WINDOW_SATURATED_AT_1MS':'SOURCE_FILL_WINDOW_SPLIT_RETRY');
+        // The returned page is incomplete. Do not spend another request splitting
+        // it or execute any of its fills. Resume from a validated current snapshot.
+        await this.fastResume(s,next);return;
       }
       if(fills.some((f:any)=>!Number.isFinite(Number(f.time))||Number(f.time)<from||Number(f.time)>end))throw Error('SOURCE_FILL_OUTSIDE_REQUESTED_WINDOW');
       fills.sort((a:any,b:any)=>asNum(a.time)-asNum(b.time)||String(a.tid).localeCompare(String(b.tid)));
@@ -3637,17 +3752,43 @@ export class MultiCoinEngine {
       }
       s.fillScanNextMs=Math.max(next,end+1);s.lastFillPoll=Date.now();s.fillRetryAfter=0;
       s.fillScanWindowMs=fills.length<500?Math.min(5*60_000,windowMs*2):windowMs;
-      await this.put(s); // Keep successful fill progress even if a later price request fails.
-      const mids:any=await info({type:'allMids'});for(const [c,v] of Object.entries(mids||{}))s.lastPrice[c]=asNum(v);
-      for(const p of Object.values(s.positions))p.last=s.lastPrice[p.coin]||p.last;
-      // Open orders were observed before processing fills.
       s.lastPoll=Date.now();s.lastError=null;
-    }catch(e){s.lastError=String(e);if(/HL_HTTP_429/.test(s.lastError))s.fillRetryAfter=Date.now()+60_000;s.errors.push(new Date().toISOString()+' '+String(e));s.errors=s.errors.slice(-30);}
+      await this.put(s); // Keep successful fill progress even if auxiliary data fails.
+      const catchingUp=Date.now()-s.fillScanNextMs>120_000;
+      if(!catchingUp){
+        try{
+          if(Date.now()-(s.ordersLastPoll||0)>=120_000){s.fillLastEndpoint='openOrders';await this.watchOrders(s);}
+          if(Date.now()-(s.fillLastMidsPoll||0)>=30_000){
+            s.fillLastEndpoint='allMids';const mids:any=await info({type:'allMids'});
+            for(const [c,v] of Object.entries(mids||{}))s.lastPrice[c]=asNum(v);
+            for(const p of Object.values(s.positions))p.last=s.lastPrice[p.coin]||p.last;
+            s.fillLastMidsPoll=Date.now();
+          }
+          s.fillAuxError=null;
+        }catch(e){
+          s.fillAuxError=s.fillLastEndpoint+': '+String(e);
+          if(/HL_HTTP_429/.test(String(e))){
+            s.fillRateFailures=Math.min(8,(s.fillRateFailures||0)+1);
+            s.fillRetryAfter=Date.now()+watchRateDelayMs(s.fillRateFailures,(e as any)?.retryMs);
+            s.errors.push(new Date().toISOString()+' '+s.fillAuxError);s.errors=s.errors.slice(-30);
+            await this.put(s);return;
+          }
+        }
+      }
+      s.fillRateFailures=0;
+    }catch(e){
+      s.lastError=String(e);
+      if(/HL_HTTP_429/.test(s.lastError)){
+        s.fillRateFailures=Math.min(8,(s.fillRateFailures||0)+1);
+        s.fillRetryAfter=Date.now()+watchRateDelayMs(s.fillRateFailures,(e as any)?.retryMs);
+      }
+      s.errors.push(new Date().toISOString()+' '+(s.fillLastEndpoint||'LOCAL')+' '+String(e));s.errors=s.errors.slice(-30);
+    }
     await this.put(s);
   }
   async status(){const s=await this.get();if(s){await this.tables();await this.flushGapPending(s);await this.reconcileLegacyGap(s);}if(!s)return{ok:true,configured:true,active:false,needs_start:true,wallet:MC_WALLET};
     let used=0,unreal=0;const positions=Object.values(s.positions).map(p=>{const mark=s.lastPrice[p.coin]||p.last||p.avg;const u=p.qty*(mark-p.avg);const margin=Math.abs(p.qty*mark)/LEVERAGE;used+=margin;unreal+=u;return{...p,direction:sign(p.qty)>0?'LONG':'SHORT',mark,unrealized:u,margin,notional:Math.abs(p.qty*mark),duration_ms:Date.now()-p.opened};});
-    const equity=s.cash+unreal;return{ok:true,version:'MULTI-COIN TRADER WATCH V2 PRE-LIVE ACCUMULATION V2.2 DUAL $1.04/$2 + V1.3.16 GAP COMMIT',mode:'VIRTUAL_ONLY_NO_REAL_ORDERS',wallet:MC_WALLET,active:s.active,session_id:s.id,started_at:s.started,last_poll:s.lastPoll,last_error:s.lastError,initial_usd:s.initial,cash_usd:s.cash,equity_usd:equity,roi_pct:(equity/s.initial-1)*100,used_margin_usd:used,free_margin_usd:equity-used,unrealized_usd:unreal,realized_gross_usd:s.gross,fees_usd:s.fees,net_realized_usd:s.gross-s.fees,turnover_usd:s.turnover,open_positions:positions,open_count:positions.length,closed_count:s.closed,wins:s.wins,losses:s.losses,win_rate_pct:s.closed?s.wins/s.closed*100:0,processed_fills:s.fills,skipped_fills:s.skipped,open_orders_count:Object.keys(s.orders||{}).length,open_orders_last_poll:s.ordersLastPoll||0,open_orders_error:s.ordersLastError||null,order_changes:s.orderChanges||0,mirror_pending_orders:Object.values(s.mirrorOrders||{}).filter(o=>o.status==='PENDING').length,mirror_theoretical_realized_gross:s.mirrorRealized||0,theoretical_fees:s.mirrorFees||0,theoretical_realized_net:(s.mirrorRealized||0)-(s.mirrorFees||0),theoretical_positions:Object.values(s.mirrorPositions||{}),matched_target_fills:s.mirrorMatches||0,mirror_unmatched_target_fills:s.mirrorUnmatched||0,copy_accuracy_pct:(s.accuracyEligible||0)>0?100*(s.accuracyMatched||0)/(s.accuracyEligible||1):null,copy_accuracy_sample:s.accuracyEligible||0,copy_accuracy_matched:s.accuracyMatched||0,copy_accuracy_gaps:s.accuracyGaps||0,copy_accuracy_since_upgrade:true,maker_target_fills:s.makerFills||0,taker_target_fills:s.takerFills||0,unknown_target_fills:s.unknownFills||0,ignored_inherited_coins:Object.keys(s.ignored),leverage:LEVERAGE,initial_margin_per_position:OPEN_MARGIN,initial_notional_per_position:OPEN_NOTIONAL,pre_live_comparison_2usd:(()=>{const v=s.preLive2; if(!v)return null;let unreal=0,used=0;const open=Object.values(v.positions).map(p=>{const mark=s.lastPrice[p.coin]||p.avg;unreal+=p.qty*(mark-p.avg);used+=Math.abs(p.qty*mark)/LEVERAGE;return{...p,mark,unrealized:p.qty*(mark-p.avg),pending_delta_usd:Math.abs(p.targetDesired-p.qty)*mark};});return{mode:'SHADOW_VIRTUAL_ONLY',initial_usd:INITIAL,initial_margin_per_position:2,initial_notional_per_position:COMPARE_OPEN_NOTIONAL,equity_usd:v.cash+unreal,roi_pct:(v.cash+unreal)/INITIAL*100-100,realized_gross_usd:v.gross,fees_usd:v.fees,realized_net_usd:v.gross-v.fees,unrealized_usd:unreal,used_margin_usd:used,free_margin_usd:v.cash+unreal-used,turnover_usd:v.turnover,executed_orders:v.executed,deferred_add_events:v.deferredAdds,deferred_reduction_events:v.deferredReductions,blocked_margin_events:v.blockedMargin,closed:v.closed,win_rate_pct:v.closed?v.wins/v.closed*100:0,average_pending_delay_ms:v.delaySamples?v.delayMsTotal/v.delaySamples:null,positions:open,minimum_notional_usd:PRELIVE_ORDER_MIN,metadata_loaded:Object.keys(s.szDecimals||{}).length>0,events_processed:v.events,limitations:['Starts tracking from deployment if current session already exists; not a historical replay','Virtual-only, no slippage/funding, exchange acceptance unverified']};})(),pre_live_accumulation:(()=>{const v=s.preLive||newPreLive();let unreal=0,used=0;const open=Object.values(v.positions).map(p=>{const mark=s.lastPrice[p.coin]||p.avg;unreal+=p.qty*(mark-p.avg);used+=Math.abs(p.qty*mark)/LEVERAGE;return{...p,mark,unrealized:p.qty*(mark-p.avg),pending_delta_usd:Math.abs(p.targetDesired-p.qty)*mark};});return{mode:'SHADOW_VIRTUAL_ONLY',initial_usd:INITIAL,equity_usd:v.cash+unreal,roi_pct:(v.cash+unreal)/INITIAL*100-100,realized_gross_usd:v.gross,fees_usd:v.fees,realized_net_usd:v.gross-v.fees,unrealized_usd:unreal,used_margin_usd:used,free_margin_usd:v.cash+unreal-used,turnover_usd:v.turnover,executed_orders:v.executed,deferred_add_events:v.deferredAdds,deferred_reduction_events:v.deferredReductions,blocked_margin_events:v.blockedMargin,closed:v.closed,win_rate_pct:v.closed?v.wins/v.closed*100:0,average_pending_delay_ms:v.delaySamples?v.delayMsTotal/v.delaySamples:null,positions:open,minimum_notional_usd:PRELIVE_ORDER_MIN,metadata_loaded:Object.keys(s.szDecimals||{}).length>0,limitations:['Shadow execution uses target fill prices; slippage and funding are not modeled','Exchange size precision loaded from metadata; order acceptance not verified','Small residual full-close uses virtual reduce-only close assumption']};})(),pre_live_test:{virtual_only:true,starting_capital_usdc:INITIAL,leverage:LEVERAGE,maximum_theoretical_initial_exposure_usd:INITIAL*LEVERAGE,fixed_position_count_limit:null,exchange_minimum_order_notional_usd:MIN_NOTIONAL,exchange_order_execution_verified:false,existing_session_unchanged_until_new_session:true},fee_assumptions:{maker:MAKER_FEE,taker:TAKER_FEE},limitations:['Virtual fill at target fill price; own order execution is not proven','Original 1:1 ledger remains unrestricted; compare with pre_live_accumulation shadow for order-size restrictions','Funding, liquidation, price slippage and exchange precision rules not modeled','Only contiguous previously audited target fills can be recovered; unknown gaps remain on hold and are never fabricated','Perpetual market only; spot fills are not included']};}
+    const equity=s.cash+unreal;return{ok:true,version:'MULTI-COIN TRADER WATCH V2 PRE-LIVE ACCUMULATION V2.2 DUAL $1.04/$2 + V1.3.16 GAP COMMIT',mode:'VIRTUAL_ONLY_NO_REAL_ORDERS',history_discontinuous:!!s.fastResumeCount,fast_resume_count:s.fastResumeCount||0,fast_resume_last:s.fastResumeLast?{at:s.fastResumeLast.at,from:s.fastResumeLast.from,discarded_virtual_coins:s.fastResumeLast.discarded_virtual_coins}:null,wallet:MC_WALLET,active:s.active,session_id:s.id,started_at:s.started,last_poll:s.lastPoll,last_error:s.lastError,initial_usd:s.initial,cash_usd:s.cash,equity_usd:equity,roi_pct:(equity/s.initial-1)*100,used_margin_usd:used,free_margin_usd:equity-used,unrealized_usd:unreal,realized_gross_usd:s.gross,fees_usd:s.fees,net_realized_usd:s.gross-s.fees,turnover_usd:s.turnover,open_positions:positions,open_count:positions.length,closed_count:s.closed,wins:s.wins,losses:s.losses,win_rate_pct:s.closed?s.wins/s.closed*100:0,processed_fills:s.fills,skipped_fills:s.skipped,open_orders_count:Object.keys(s.orders||{}).length,open_orders_last_poll:s.ordersLastPoll||0,open_orders_error:s.ordersLastError||null,order_changes:s.orderChanges||0,mirror_pending_orders:Object.values(s.mirrorOrders||{}).filter(o=>o.status==='PENDING').length,mirror_theoretical_realized_gross:s.mirrorRealized||0,theoretical_fees:s.mirrorFees||0,theoretical_realized_net:(s.mirrorRealized||0)-(s.mirrorFees||0),theoretical_positions:Object.values(s.mirrorPositions||{}),matched_target_fills:s.mirrorMatches||0,mirror_unmatched_target_fills:s.mirrorUnmatched||0,copy_accuracy_pct:(s.accuracyEligible||0)>0?100*(s.accuracyMatched||0)/(s.accuracyEligible||1):null,copy_accuracy_sample:s.accuracyEligible||0,copy_accuracy_matched:s.accuracyMatched||0,copy_accuracy_gaps:s.accuracyGaps||0,copy_accuracy_since_upgrade:true,maker_target_fills:s.makerFills||0,taker_target_fills:s.takerFills||0,unknown_target_fills:s.unknownFills||0,ignored_inherited_coins:Object.keys(s.ignored),leverage:LEVERAGE,initial_margin_per_position:OPEN_MARGIN,initial_notional_per_position:OPEN_NOTIONAL,pre_live_comparison_2usd:(()=>{const v=s.preLive2; if(!v)return null;let unreal=0,used=0;const open=Object.values(v.positions).map(p=>{const mark=s.lastPrice[p.coin]||p.avg;unreal+=p.qty*(mark-p.avg);used+=Math.abs(p.qty*mark)/LEVERAGE;return{...p,mark,unrealized:p.qty*(mark-p.avg),pending_delta_usd:Math.abs(p.targetDesired-p.qty)*mark};});return{mode:'SHADOW_VIRTUAL_ONLY',initial_usd:INITIAL,initial_margin_per_position:2,initial_notional_per_position:COMPARE_OPEN_NOTIONAL,equity_usd:v.cash+unreal,roi_pct:(v.cash+unreal)/INITIAL*100-100,realized_gross_usd:v.gross,fees_usd:v.fees,realized_net_usd:v.gross-v.fees,unrealized_usd:unreal,used_margin_usd:used,free_margin_usd:v.cash+unreal-used,turnover_usd:v.turnover,executed_orders:v.executed,deferred_add_events:v.deferredAdds,deferred_reduction_events:v.deferredReductions,blocked_margin_events:v.blockedMargin,closed:v.closed,win_rate_pct:v.closed?v.wins/v.closed*100:0,average_pending_delay_ms:v.delaySamples?v.delayMsTotal/v.delaySamples:null,positions:open,minimum_notional_usd:PRELIVE_ORDER_MIN,metadata_loaded:Object.keys(s.szDecimals||{}).length>0,events_processed:v.events,limitations:['Starts tracking from deployment if current session already exists; not a historical replay','Virtual-only, no slippage/funding, exchange acceptance unverified']};})(),pre_live_accumulation:(()=>{const v=s.preLive||newPreLive();let unreal=0,used=0;const open=Object.values(v.positions).map(p=>{const mark=s.lastPrice[p.coin]||p.avg;unreal+=p.qty*(mark-p.avg);used+=Math.abs(p.qty*mark)/LEVERAGE;return{...p,mark,unrealized:p.qty*(mark-p.avg),pending_delta_usd:Math.abs(p.targetDesired-p.qty)*mark};});return{mode:'SHADOW_VIRTUAL_ONLY',initial_usd:INITIAL,equity_usd:v.cash+unreal,roi_pct:(v.cash+unreal)/INITIAL*100-100,realized_gross_usd:v.gross,fees_usd:v.fees,realized_net_usd:v.gross-v.fees,unrealized_usd:unreal,used_margin_usd:used,free_margin_usd:v.cash+unreal-used,turnover_usd:v.turnover,executed_orders:v.executed,deferred_add_events:v.deferredAdds,deferred_reduction_events:v.deferredReductions,blocked_margin_events:v.blockedMargin,closed:v.closed,win_rate_pct:v.closed?v.wins/v.closed*100:0,average_pending_delay_ms:v.delaySamples?v.delayMsTotal/v.delaySamples:null,positions:open,minimum_notional_usd:PRELIVE_ORDER_MIN,metadata_loaded:Object.keys(s.szDecimals||{}).length>0,limitations:['Shadow execution uses target fill prices; slippage and funding are not modeled','Exchange size precision loaded from metadata; order acceptance not verified','Small residual full-close uses virtual reduce-only close assumption']};})(),pre_live_test:{virtual_only:true,starting_capital_usdc:INITIAL,leverage:LEVERAGE,maximum_theoretical_initial_exposure_usd:INITIAL*LEVERAGE,fixed_position_count_limit:null,exchange_minimum_order_notional_usd:MIN_NOTIONAL,exchange_order_execution_verified:false,existing_session_unchanged_until_new_session:true},fee_assumptions:{maker:MAKER_FEE,taker:TAKER_FEE},limitations:['Virtual fill at target fill price; own order execution is not proven','Original 1:1 ledger remains unrestricted; compare with pre_live_accumulation shadow for order-size restrictions','Funding, liquidation, price slippage and exchange precision rules not modeled','FAST RESUME skips old fills; virtual P/L and win rate are not continuous across marked gaps. Discontinuous virtual positions are archived without fabricated closes','Only contiguous previously audited target fills can be recovered; unknown gaps remain on hold and are never fabricated','Perpetual market only; spot fills are not included']};}
 
   // Read-only target position observer. Separate key: never mutates the virtual session.
   async targetPositions(){
@@ -5163,7 +5304,10 @@ export class TraderWatch {
     const mc = await multi.get();
     if(mc?.active){
       try{await multi.poll();}
-      finally{const current=await multi.get();if(current?.active&&!await this.ctx.storage.get('multiCoinResetIncomplete'))await this.ctx.storage.setAlarm(Math.max(Date.now()+10000,current.fillRetryAfter||0));}
+      finally{const current=await multi.get();if(current?.active&&!await this.ctx.storage.get('multiCoinResetIncomplete')){
+        const lag=Date.now()-(current.fillScanNextMs??current.cursor);
+        await this.ctx.storage.setAlarm(Math.max(Date.now()+(lag>120_000?15_000:10_000),current.fillRetryAfter||0));
+      }}
       return;
     }
     if(mc && !mc.active) return;
@@ -5439,7 +5583,7 @@ export class TraderWatch {
           alarm=Math.max(Date.now()+1000,mc.fillRetryAfter||0);await storage.setAlarm(alarm);rearmed=true;
         }
       }
-      return response({ok:true,active:!!mc?.active,session_id:mc?.id||null,last_poll:mc?.lastPoll||null,last_fill_poll:mc?.lastFillPoll||null,last_error:mc?.lastError||null,source_cursor_ms:mc?.cursor||null,scan_next_ms:mc?.fillScanNextMs||null,scan_lag_ms:mc?.fillScanNextMs?Math.max(0,Date.now()-mc.fillScanNextMs):null,scan_window_ms:mc?.fillScanWindowMs||null,retry_after:mc?.fillRetryAfter||null,alarm_at:alarm,alarm_rearmed:rearmed});
+      return response({ok:true,active:!!mc?.active,session_id:mc?.id||null,last_poll:mc?.lastPoll||null,last_fill_poll:mc?.lastFillPoll||null,last_error:mc?.lastError||null,fast_resume_count:mc?.fastResumeCount||0,fast_resume_last:mc?.fastResumeLast?{at:mc.fastResumeLast.at,from:mc.fastResumeLast.from,discarded_virtual_coins:mc.fastResumeLast.discarded_virtual_coins}:null,source_cursor_ms:mc?.cursor||null,scan_next_ms:mc?.fillScanNextMs||null,scan_lag_ms:mc?.fillScanNextMs?Math.max(0,Date.now()-mc.fillScanNextMs):null,scan_window_ms:mc?.fillScanWindowMs||null,retry_after:mc?.fillRetryAfter||null,rate_failures:mc?.fillRateFailures||0,last_endpoint:mc?.fillLastEndpoint||null,aux_error:mc?.fillAuxError||null,last_mids_poll:mc?.fillLastMidsPoll||null,alarm_at:alarm,alarm_rearmed:rearmed});
     }
     if(path.startsWith("/multi/")) {
       const multi=new MultiCoinEngine(this.ctx.storage,this.env.DB);
