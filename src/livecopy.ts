@@ -1,3 +1,4 @@
+// STAGE18 API MONITOR + LOW LOAD DASHBOARD: REST telemetry, 60s balance/target cache, 10min ready history. No trading logic changes.
 // STAGE18 MAKER FIRST: explicit START arms ALO OPEN/ADD with one verified IOC fallback.
 // The ALO terminal receipt is committed first; a separate durable IOC child uses only the confirmed unfilled remainder.
 // Never retry ambiguous writes. Recheck source, ownership, price, margin, cap and authorization before fallback.
@@ -15,6 +16,67 @@
 // STAGE18 EXCHANGE RECOVERY: fair oldest-check scheduling, genuine-fill filtering, known-OID terminal reconciliation. No replay.
 // STAGE18: ZEC enabled under the same execution rules as other assets.
 // STAGE18 FULL RESET FIX: verified flat exchange + explicit abandonment of old local intents.
+
+// STAGE18 API MONITOR: observe outgoing REST, never send a probe to Hyperliquid.
+// Local isolate counters; no storage or D1 writes per request. No credentials/body logged.
+// Rolling 60 one-second buckets; count requests at dispatch, including rejected HTTP calls.
+type HLApiModule='TRADING'|'DASHBOARD'|'WATCHER'|'TARGET_DASHBOARD'|'LEGACY';
+type HLApiCount={requests:number;weight:number;http429:number;http_errors:number;network_errors:number;items:number;unknown_items:number};
+type HLApiBucket={sec:number;rows:Map<string,HLApiCount>};
+const hlCount=():HLApiCount=>({requests:0,weight:0,http429:0,http_errors:0,network_errors:0,items:0,unknown_items:0});
+const hlAdd=(a:HLApiCount,b:HLApiCount)=>{for(const k of Object.keys(a) as (keyof HLApiCount)[])a[k]+=b[k];return a;};
+const HL_API_LIGHT=new Set(['l2Book','allMids','clearinghouseState','orderStatus','spotClearinghouseState','exchangeStatus']);
+const HL_API_ITEMS=new Set(['recentTrades','historicalOrders','userFills','userFillsByTime','fundingHistory','userFunding','nonUserFundingUpdates','twapHistory','userTwapSliceFills','userTwapSliceFillsByTime','delegatorHistory','delegatorRewards','validatorStats']);
+function hlApiCost(url:string,init:RequestInit){
+  let body:any={};try{body=typeof init.body==='string'?JSON.parse(init.body):{};}catch{}
+  if(url.endsWith('/exchange')){
+    const a=body?.action||{};
+    const len=Math.max(0,...Object.values(a).filter(Array.isArray).map((v:any)=>v.length));
+    return {endpoint:'exchange:'+String(a.type||'unknown').slice(0,60),base:1+Math.floor(len/40),per:0};
+  }
+  const type=String(body?.type||'unknown').slice(0,60);
+  return {endpoint:type,base:HL_API_LIGHT.has(type)?2:type==='userRole'?60:20,per:HL_API_ITEMS.has(type)?20:type==='candleSnapshot'?60:0};
+}
+class HLApiMonitor {
+  readonly since=Date.now();private slots:HLApiBucket[]=Array.from({length:60},()=>({sec:-1,rows:new Map()}));
+  private peak=0;private total429=0;private last429:{at:number;module:HLApiModule;endpoint:string;local_weight:number}|null=null;
+  private total(now=Date.now()){const sec=Math.floor(now/1000);let w=0;for(const b of this.slots)if(b.sec<=sec&&b.sec>sec-60)for(const r of b.rows.values())w+=r.weight;return w;}
+  private bump(){this.peak=Math.max(this.peak,this.total());}
+  begin(module:HLApiModule,url:string,init:RequestInit){
+    const spec=hlApiCost(url,init),sec=Math.floor(Date.now()/1000),idx=sec%60;
+    let b=this.slots[idx];if(b.sec!==sec)this.slots[idx]=b={sec,rows:new Map()};
+    const key=module+'|'+spec.endpoint;let row=b.rows.get(key);if(!row){row=hlCount();b.rows.set(key,row);}
+    row.requests++;row.weight+=spec.base;this.bump();
+    return {row,spec,module,settled:false};
+  }
+  response(t:ReturnType<HLApiMonitor['begin']>,status:number){
+    if(status>=400)t.row.http_errors++;
+    if(status===429){t.row.http429++;this.total429++;this.last429={at:Date.now(),module:t.module,endpoint:t.spec.endpoint,local_weight:this.total()};}
+    if(status>=200&&status<300&&t.spec.per)t.row.unknown_items++;
+  }
+  items(t:ReturnType<HLApiMonitor['begin']>,data:any){
+    if(t.settled||!t.spec.per)return;t.settled=true;
+    if(Array.isArray(data)){t.row.unknown_items=Math.max(0,t.row.unknown_items-1);t.row.items+=data.length;
+      // Conservative estimate: round an incomplete group up; exchange may round differently.
+      t.row.weight+=Math.ceil(data.length/t.spec.per);this.bump();}
+  }
+  snapshot(){const at=Date.now(),sec=Math.floor(at/1000),rows=new Map<string,HLApiCount>();
+    for(const b of this.slots)if(b.sec<=sec&&b.sec>sec-60)for(const [k,v] of b.rows){let row=rows.get(k);if(!row){row=hlCount();rows.set(k,row);}hlAdd(row,v);}
+    const endpoints=[...rows].map(([key,v])=>{const [module,endpoint]=key.split('|');return {module,endpoint,...v};}).sort((a,b)=>b.weight-a.weight);
+    const total=hlCount();for(const e of endpoints)hlAdd(total,e);
+    return {at,since:this.since,window_seconds:60,weight:total.weight,requests:total.requests,http429:total.http429,http_errors:total.http_errors,network_errors:total.network_errors,unknown_items:total.unknown_items,peak_weight:Math.max(this.peak,total.weight),http429_since_start:this.total429,last429:this.last429,endpoints};
+  }
+}
+const hlControllerMeter=new HLApiMonitor(),hlSourceMeter=new HLApiMonitor();
+const hlTrackedResponses=new WeakMap<Response,{meter:HLApiMonitor;ticket:ReturnType<HLApiMonitor['begin']>}>();
+async function hlMeasuredFetch(meter:HLApiMonitor,module:HLApiModule,url:string,init:RequestInit){
+  const t=meter.begin(module,url,init);let r:Response;
+  try{r=await fetch(url,init);}catch(e){t.row.network_errors++;throw e;}
+  meter.response(t,r.status);if(r.ok&&t.spec.per)hlTrackedResponses.set(r,{meter,ticket:t});return r;
+}
+function hlMeasureParsed(r:Response,data:any){const t=hlTrackedResponses.get(r);if(t){t.meter.items(t.ticket,data);hlTrackedResponses.delete(r);}return data;}
+async function hlMeasuredJson(r:Response){return hlMeasureParsed(r,await r.json());}
+
 // ===== LIVE COPY CONFIG — EDIT THESE VALUES ONLY =====
 // OPEN sizing: start with $2 margin, but ALWAYS meet the $10.40 minimum order notional.
 // Required margin = max($2, $10.40 / selected coin leverage).
@@ -400,9 +462,9 @@ const normalizeKey = (x?: string) => x ? (x.startsWith('0x') ? x : `0x${x}`) : '
 let liveCopyRateUntil=0;
 export function liveCopyRateDeadline(){return liveCopyRateUntil;}
 export function restoreLiveCopyRateDeadline(until:number){if(Number.isFinite(until))liveCopyRateUntil=Math.max(liveCopyRateUntil,until);}
-export async function guardedLiveCopyFetch(url:string,init:RequestInit):Promise<Response>{
+export async function guardedLiveCopyFetch(url:string,init:RequestInit,module:HLApiModule='TRADING'):Promise<Response>{
   if(Date.now()<liveCopyRateUntil)throw Error('HYPERLIQUID_HTTP_429:LOCAL_BACKOFF');
-  const response=await fetch(url,init);
+  const response=await hlMeasuredFetch(hlControllerMeter,module,url,init);
   if(response.status===429){
     const retry=response.headers.get('Retry-After');
     const seconds=retry!==null?Number(retry):NaN;
@@ -411,14 +473,14 @@ export async function guardedLiveCopyFetch(url:string,init:RequestInit):Promise<
   }
   return response;
 }
-const post = async (url: string, body: unknown) => {
-  const r = await guardedLiveCopyFetch(url, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify(body) });
+const post = async (url: string, body: unknown,module:HLApiModule='TRADING') => {
+  const r = await guardedLiveCopyFetch(url, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify(body) },module);
   const raw = await r.text();
   let data: any; try { data = JSON.parse(raw); } catch { if(!r.ok)throw Error(`HYPERLIQUID_HTTP_${r.status}:${raw.slice(0,120)}`); throw Error(`NON_JSON_RESPONSE_${r.status}`); }
   if (!r.ok) throw Error(`HYPERLIQUID_HTTP_${r.status}:${JSON.stringify(data).slice(0,250)}`);
-  return data;
+  return hlMeasureParsed(r,data);
 };
-const info = (body: unknown) => post(INFO, body);
+const info = (body: unknown,module:HLApiModule='TRADING') => post(INFO, body,module);
 const decimalQty = (q: number, decimals: number) => {
   const factor = 10 ** decimals;
   return Math.floor((q + 1e-12) * factor) / factor;
@@ -467,7 +529,7 @@ function validLiveCopyMeta(value:any):boolean{
   return Array.isArray(value?.universe)&&value.universe.length>0&&value.universe.every((a:any)=>
     typeof a?.name==='string'&&Number.isInteger(a.szDecimals)&&a.szDecimals>=0&&a.szDecimals<=8);
 }
-export async function cachedLiveCopyMeta(storage?:MetaStorage):Promise<any>{
+export async function cachedLiveCopyMeta(storage?:MetaStorage,module:HLApiModule='TRADING'):Promise<any>{
   if(liveCopyMetaCache && Date.now()<liveCopyMetaCache.expiresAt)return liveCopyMetaCache.value;
   if(!liveCopyMetaInFlight)liveCopyMetaInFlight=(async()=>{
     const stored=storage?await storage.get<{at:number;universe:any[]}>(SHARED_META_KEY):undefined;
@@ -475,7 +537,7 @@ export async function cachedLiveCopyMeta(storage?:MetaStorage):Promise<any>{
       liveCopyMetaCache={value:{universe:stored.universe},expiresAt:stored.at+SHARED_META_TTL};
       return liveCopyMetaCache.value;
     }
-    const value=await info({type:'meta'});
+    const value=await info({type:'meta'},module);
     if(!validLiveCopyMeta(value))throw Error('META_INVALID_RESPONSE');
     const at=Date.now();
     if(storage)await storage.put(SHARED_META_KEY,{at,universe:value.universe});
@@ -492,11 +554,11 @@ export async function resolveCoinLeverage(coin:string,storage?:MetaStorage):Prom
   return {preferredLeverage:LIVE_COPY_PREFERRED_LEVERAGE,maxLeverage,
     selectedLeverage:Math.min(LIVE_COPY_PREFERRED_LEVERAGE,maxLeverage)};
 }
-export async function readLiveAccount(env: LiveCopyEnv,storage?:MetaStorage) {
+export async function readLiveAccount(env: LiveCopyEnv,storage?:MetaStorage,module:HLApiModule='TRADING') {
   const master = env.HYPERLIQUID_MASTER_ACCOUNT?.trim() || '';
   if (!validAddress(master)) throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');
-  const meta=await cachedLiveCopyMeta(storage);
-  const state=await info({type:'clearinghouseState',user:master});
+  const meta=await cachedLiveCopyMeta(storage,module);
+  const state=await info({type:'clearinghouseState',user:master},module);
   if(!Array.isArray(state?.assetPositions)||!Array.isArray(meta?.universe)||!meta.universe.length||state.assetPositions.some((e:any)=>!e?.position||typeof e.position.coin!=='string'||e.position.szi===null||e.position.szi===''||!Number.isFinite(Number(e.position.szi))))throw Error('INVALID_ACCOUNT_SNAPSHOT');
   const positions = state.assetPositions.map((entry:any) => {
     const p = entry.position || {};
@@ -822,7 +884,7 @@ export class LiveCopyControllerStage7 {
         return json({ok:true,bootstrapped:true,session:cursor.session,rowid:cursor.rowid,processed:0,trading_enabled:this.liveEnabled()});
       }
       const rows=await this.env.DB.prepare('SELECT rowid,session_id,fill_id,at,coin,payload FROM mc_watch_events WHERE rowid>? ORDER BY rowid ASC LIMIT 100').bind(cursor.rowid).all<{rowid:number;session_id:string;fill_id:string;at:number;coin:string;payload:string}>();
-      const metadata=await (async()=>{try{const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'meta'})});if(!r.ok)throw Error('META_HTTP_'+r.status);return await r.json() as any;}catch{return null;}})();
+      const metadata=await (async()=>{try{const r=await hlMeasuredFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'meta'})});if(!r.ok)throw Error('META_HTTP_'+r.status);return await r.json() as any;}catch{return null;}})();
       if(!metadata?.universe)return json({ok:false,error:'METADATA_UNAVAILABLE',cursor},503);
       const precisions=new Map<string,number>(metadata.universe.map((a:any)=>[a.name,a.szDecimals]));
       let processed=0,ignored=0;let failure:any=null;
@@ -871,7 +933,7 @@ export class LiveCopyControllerStage7 {
       // Fetch fresh mark prices from exchange; entry price is NOT a current reference.
       exchange.positions=async()=>{
         const a=await readLiveAccount(this.env);
-        const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
+        const r=await hlMeasuredFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
         if(!r.ok)throw Error('MID_PRICES_UNAVAILABLE');
         const mids=await r.json() as Record<string,string>;
         return a.positions.map((p:any)=>{
@@ -926,7 +988,7 @@ export class LiveCopyControllerStage7 {
     let markPrice:number;
     try{
       account=await readLiveAccount(this.env);
-      const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
+      const r=await hlMeasuredFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
       if(!r.ok)throw Error('MARK_PRICE_HTTP_'+r.status);
       const mids=await r.json() as Record<string,string>;
       markPrice=Number(mids[coin]);
@@ -1025,7 +1087,7 @@ export class LiveCopyControllerStage7 {
   // Accounting only: never substitute unified balances into order execution checks.
   private async overviewBalances(account:Awaited<ReturnType<typeof readLiveAccount>>,displayInfo?: (type:string)=>Promise<any>){
     const info=async(type:string)=>{
-      const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:account.masterAccount})});
+      const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:account.masterAccount})},'DASHBOARD');
       if(!r.ok)throw Error('OVERVIEW_'+type+'_HTTP_'+r.status);
       return await r.json() as any;
     };
@@ -1057,8 +1119,8 @@ export class LiveCopyControllerStage7 {
     return b.mode==='unifiedAccount'?{...b,equity:b.spotTotal,used:b.spotHold,free:b.spotTotal-b.spotHold,source:'UNIFIED_EXCHANGE_USDC_TOTAL'}:b;
   }
   // Dashboard-only budgets: trading never waits for this read-only job.
-  private readonly OVERVIEW_INTERVAL_MS=30_000;
-  private readonly HISTORY_INTERVAL_MS=300_000;
+  private readonly OVERVIEW_INTERVAL_MS=60_000;
+  private readonly HISTORY_INTERVAL_MS=600_000;
   private readonly HISTORY_SETTLE_MS=60_000;
   private readonly HISTORY_WINDOW_MS=86_400_000;
   private readonly OVERVIEW_RETRY_KEY='live_copy_v23_overview_read_retry_after';
@@ -1095,9 +1157,9 @@ export class LiveCopyControllerStage7 {
   private async overviewInfo(wallet:string,type:string,extra:any={}){
     const blocked=await this.overviewBlocked();if(blocked)throw Error('OVERVIEW_DEFERRED:'+blocked);
     try{
-      const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:wallet,...extra})});
+      const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:wallet,...extra})},'DASHBOARD');
       if(!r.ok)throw Error('OVERVIEW_'+type+'_HTTP_'+r.status);
-      return await r.json();
+      return await hlMeasuredJson(r);
     }catch(e){await this.overviewNote429(e);throw e;}
   }
   private async overviewDisplayInfo(wallet:string,type:string){
@@ -1136,7 +1198,7 @@ export class LiveCopyControllerStage7 {
         const db=store.db;
         const target=Date.now()-this.HISTORY_SETTLE_MS;
         // One history/portfolio request per overview cycle (including initial backfill).
-        // Pick the least advanced due stream; after catch-up each stream waits 5 minutes.
+        // Pick the least advanced due stream; after catch-up each stream waits 10 minutes.
         const candidates=['fill','fund','cash'].filter(k=>state[k].next<=target&&state[k].due<=now&&(this.historyRetryByStream[k]||0)<=now)
           .sort((a,b)=>state[a].due-state[b].due||state[a].next-state[b].next);
         const key=candidates[0]||((state.fill.ready&&state.fund.ready&&state.cash.ready&&state.portfolioDue<=now&&(this.historyRetryByStream.portfolio||0)<=now)?'portfolio':null);
@@ -1270,7 +1332,7 @@ export class LiveCopyControllerStage7 {
     const prior=await this.lifetimeSaved();
     if(prior&&(prior.start_ms!==start||prior.initial_unrealized_usd!==initialUnreal||prior.initial_flat!==true)&&body.replace_baseline!==true)throw Error('ACCOUNTING_BASELINE_ALREADY_SAVED_CONFIRM_CHANGE');
     const end=Date.now();let requests=0;const warnings:string[]=[];
-    const info=async(type:string,extra:any={})=>{if(++requests>40)throw Error('ACCOUNTING_REQUEST_BUDGET_EXCEEDED');const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user,...extra})});if(!r.ok)throw Error('ACCOUNTING_'+type+'_HTTP_'+r.status);return await r.json();};
+    const info=async(type:string,extra:any={})=>{if(++requests>40)throw Error('ACCOUNTING_REQUEST_BUDGET_EXCEEDED');const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user,...extra})},'DASHBOARD');if(!r.ok)throw Error('ACCOUNTING_'+type+'_HTTP_'+r.status);return await hlMeasuredJson(r);};
     const num=(v:any,label:string)=>{if(v===null||v===undefined||v===''||!Number.isFinite(Number(v)))throw Error('INVALID_ACCOUNTING_NUMBER:'+label);return Number(v);};
     // Inclusive time ranges split into disjoint windows; no lost fills at a page boundary.
     // At 500 returned rows assume a possible cap even for endpoints allowing 2000.
@@ -1293,7 +1355,7 @@ export class LiveCopyControllerStage7 {
     if(raw.some(f=>Number(f.time)===start)||fundingRows.some(f=>Number(f.time)===start)||cashRows.some(r=>r!==fundingAnchor&&Number(r.time)===start))warnings.push('ACCOUNTING_FUNDING_TIMESTAMP_ORDER_AMBIGUOUS');
     const portfolio=await info('portfolio');
     if(!Array.isArray(portfolio))throw Error('INVALID_ACCOUNTING_PORTFOLIO');
-    const account=await readLiveAccount(this.env,this.state.storage),balances=await this.displayBalances(account),captured=Date.now();
+    const account=await readLiveAccount(this.env,this.state.storage,'DASHBOARD'),balances=await this.displayBalances(account),captured=Date.now();
     const tail=await info('userFillsByTime',{startTime:end+1,endTime:captured,aggregateByTime:false});
     const fundingTail=await info('userFunding',{startTime:end+1,endTime:captured});
     const cashTail=await info('userNonFundingLedgerUpdates',{startTime:end+1,endTime:captured});
@@ -1797,7 +1859,7 @@ export class LiveCopyControllerStage7 {
         throw Error('RECONCILE_HTTP_429');
       }
       if(!response.ok)throw Error('RECONCILE_HTTP_'+response.status);
-      return await response.json();
+      return await hlMeasuredJson(response);
     };
     // One candidate per synchronization tick to avoid a burst of info calls.
     const selected=candidates.find(([coin])=>coin===selectedCoin);if(!selected)return;
@@ -2332,6 +2394,27 @@ export class LiveCopyControllerStage7 {
     const latest=await this.load();this.audit(latest,'SOURCE_HEALTH',undefined,JSON.stringify(health).slice(0,900));await this.save(latest);
     return health;
   }
+  private apiMonitorSource:{at:number;data:any;error?:string}|null=null;
+  private apiMonitorInFlight:Promise<void>|null=null;
+  private apiMonitorSampledPeak=0;
+  private async apiMonitorReport(){
+    if(!this.apiMonitorSource||Date.now()-this.apiMonitorSource.at>=10_000){
+      if(!this.apiMonitorInFlight)this.apiMonitorInFlight=(async()=>{
+        try{const source=(this.env as any).TRADER_WATCH;if(!source)throw Error('TRADER_WATCH_BINDING_MISSING');
+          const stub=source.getByName?source.getByName('btc-trader-watch-v1'):source.get(source.idFromName('btc-trader-watch-v1'));
+          const r=await stub.fetch(new Request('https://trader-watch/multi/api-monitor-v1',{headers:{authorization:`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`}}));
+          if(!r.ok)throw Error('SOURCE_MONITOR_HTTP_'+r.status);const v:any=await r.json();if(!v?.ok||!Number.isFinite(v.monitor?.weight))throw Error('SOURCE_MONITOR_INVALID');
+          this.apiMonitorSource={at:Date.now(),data:v.monitor};
+        }catch(e){this.apiMonitorSource={at:Date.now(),data:this.apiMonitorSource?.data||null,error:String(e).slice(0,200)};}
+      })().finally(()=>{this.apiMonitorInFlight=null;});
+      await this.apiMonitorInFlight;
+    }
+    const local=hlControllerMeter.snapshot(),remote=this.apiMonitorSource?.data||null;
+    const complete=!!remote&&!this.apiMonitorSource?.error&&Math.abs(local.at-remote.at)<=15_000;
+    const combined=complete?local.weight+remote.weight:null;
+    if(combined!==null)this.apiMonitorSampledPeak=Math.max(this.apiMonitorSampledPeak,combined);
+    return {ok:true,limit:1200,at:local.at,controller:local,source:remote,source_error:this.apiMonitorSource?.error||null,combined_weight:combined,combined_sampled_peak:this.apiMonitorSampledPeak,scope:'LOCAL_REST_ESTIMATE_NOT_IP_TOTAL',rounding:'CEIL_ITEMS_CONSERVATIVE',window_alignment_ms:remote?Math.abs(local.at-remote.at):null};
+  }
   private resetRunning=false;
   private mutationRunning=false;
   private activeOperations=0;
@@ -2396,6 +2479,7 @@ export class LiveCopyControllerStage7 {
   async fetch(request:Request):Promise<Response>{
     if(!this.env.LIVE_COPY_ADMIN_TOKEN||request.headers.get('authorization')!==`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`)return json({ok:false,error:'UNAUTHORIZED'},401);
     const path=new URL(request.url).pathname;
+    if(request.method==='GET'&&path==='/api-monitor')return json(await this.apiMonitorReport());
     if(this.resetRunning)return json({ok:false,error:'FULL_RESET_BUSY'},409);
     if(path==='/full-reset'&&request.method==='POST'){
       if(this.activeOperations)return json({ok:false,error:'OPERATIONS_IN_FLIGHT_RETRY'},409);
@@ -2500,7 +2584,7 @@ export class LiveCopyControllerStage7 {
       this.overviewInFlight=true;this.overviewNextAttemptAt=now+this.OVERVIEW_INTERVAL_MS;
       try {
         const blocked=await this.overviewBlocked();if(blocked)return fallback(blocked);
-        const account=await readLiveAccount(this.env,this.state.storage);
+        const account=await readLiveAccount(this.env,this.state.storage,'DASHBOARD');
         const balances=await this.displayBalances(account,type=>this.overviewDisplayInfo(account.masterAccount.toLowerCase(),type));
         const captured=Date.now();
         const ledger=await this.ledger();
@@ -2544,7 +2628,7 @@ export class LiveCopyControllerStage7 {
       }catch(e){await this.overviewNote429(e);return fallback(String(e));}
       finally{this.overviewInFlight=false;}
     }
-    if(request.method==='GET'&&path==='/status'){const statusLedger=await this.ledger();return json({ok:true,version:'V2.3_STAGE18_MAKER_FIRST_TAKER_FALLBACK',maker_test_active:this.makerTestActive(s),maker_fallback_active:this.makerFallbackActive(s),maker_stats:this.makerStats(statusLedger),maker_pending:await this.makerPending().then(p=>p?{coin:p.coin,intentId:p.intentId,created_at:p.createdAt,next_at:p.nextAt,last_error:p.lastError||null}:null),source_health:await this.state.storage.get('live_copy_v23_source_health')||null,d1_cursor:await this.state.storage.get('live_copy_v23_d1_cursor')||null,market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys(statusLedger.intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});}
+    if(request.method==='GET'&&path==='/status'){const statusLedger=await this.ledger();return json({ok:true,version:'V2.3_STAGE18_MAKER_FIRST_API_MONITOR',maker_test_active:this.makerTestActive(s),maker_fallback_active:this.makerFallbackActive(s),maker_stats:this.makerStats(statusLedger),maker_pending:await this.makerPending().then(p=>p?{coin:p.coin,intentId:p.intentId,created_at:p.createdAt,next_at:p.nextAt,last_error:p.lastError||null}:null),source_health:await this.state.storage.get('live_copy_v23_source_health')||null,d1_cursor:await this.state.storage.get('live_copy_v23_d1_cursor')||null,market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys(statusLedger.intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});}
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -3379,7 +3463,7 @@ export interface LiveDashboardEnv {
 }
 const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hyperliquid LIVE COPY · Stage 18 · Full Reset</title><style>
 :root{color-scheme:dark}body{font:14px system-ui;background:#0e1624;color:#e6edf7;max-width:1250px;margin:auto;padding:18px}section{background:#172539;border:1px solid #31445d;border-radius:13px;padding:16px;margin:14px 0}h1{font-size:24px}small,.muted{color:#a8b7cb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.card{padding:14px;background:#21334b;border-radius:10px}.card b{font-size:23px;display:block;margin-top:7px}button,input{border-radius:9px;padding:11px;border:1px solid #4a5f7a;color:white;background:#254b80}button{cursor:pointer}button:disabled{opacity:.4;cursor:not-allowed}.danger{background:#842e3c}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}table{width:100%;border-collapse:collapse}td,th{padding:10px;text-align:left;border-bottom:1px solid #34465e}th{color:#a8b7cb}#message{white-space:pre-wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}</style></head><body>
-<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · MAKER FIRST</small></h1><p class="muted">Stage 18 · Реална сесия · Cross 10x · $20 чисто нов вход · $10 ADD/REMOVE/REVERSAL · $60 максимум на монета. REVERSAL затваря старата позиция с MARKET CLOSE и изчаква потвърдено нулево количество преди ново натрупване. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции и ордери. Стари непотвърдени записи (над 5 минути) се изчистват само след изрично потвърждение и две актуални проверки на борсата.</p>
+<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · MAKER FIRST · API MONITOR</small></h1><p class="muted">Stage 18 · Реална сесия · Cross 10x · $20 чисто нов вход · $10 ADD/REMOVE/REVERSAL · $60 максимум на монета. REVERSAL затваря старата позиция с MARKET CLOSE и изчаква потвърдено нулево количество преди ново натрупване. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции и ордери. Стари непотвърдени записи (над 5 минути) се изчистват само след изрично потвърждение и две актуални проверки на борсата.</p>
 <section><div class="bar"><input id="token" type="password" autocomplete="off" placeholder="LIVE_COPY_ADMIN_TOKEN"><button id="connect">🔗 СВЪРЖИ</button><button id="logout">ИЗХОД</button> <small>Входът се запазва за 30 дни на това устройство.</small><button id="refresh">↻ REFRESH</button><button id="sync">↻ SYNC NEW FILLS</button><button id="start">▶ START · AUTO SYNC</button><button id="stop">■ STOP</button><button id="full-reset" class="danger" disabled>FULL RESET</button><button id="all" class="danger" disabled title="Изисква STOP и разрешение за реално затваряне">CLOSE ALL · НЕАКТИВНО</button></div><p id="connection" role="status" class="muted">Връзка: НЕСВЪРЗАН</p><p class="muted">Екранът се обновява автоматично през 5 сек, когато е отворен.</p><p id="message" role="status">Въведи администраторския токен и натисни СВЪРЖИ.</p></section>
 <section><h2>LIVE COPY · OVERVIEW <small>Реален USDC акаунт · капитал $100</small></h2>
 <div class="cards">
@@ -3426,8 +3510,11 @@ const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta n
 <div class="card">Нето по баланс без funding (ориент.)<b id="diag-tradenet">—</b></div>
 <div class="card">Очакван EQUITY от P/L<b id="diag-expected">—</b></div>
 <div class="card">Разлика (EQUITY − очакван)<b id="diag-diff">—</b></div>
-</div><p id="diag-mode" class="muted"></p><p class="muted">Разликата е диагностична: може да включва funding, други сделки, депозити/тегления или особености на баланса. Не е доказателство за грешка.</p></details><p id="overview-note" class="muted">Балансът се обновява до веднъж на 30 секунди; историята на сделките до веднъж на 60 секунди. Не включва виртуални сделки.</p></section>
+</div><p id="diag-mode" class="muted"></p><p class="muted">Разликата е диагностична: може да включва funding, други сделки, депозити/тегления или особености на баланса. Не е доказателство за грешка.</p></details><p id="overview-note" class="muted">Балансът се обновява до веднъж на 60 секунди; синхронизираната финансова история — на 10 минути за поток. Начално наваксване: максимум една страница на 60 сек. Не включва виртуални сделки.</p></section>
 <section><h2>Състояние</h2><div class="cards"><div class="card">MODE<b id="mode">—</b></div><div class="card">REAL EXECUTION<b id="real">—</b></div><div class="card">TRACKED COINS<b id="coins">—</b></div><div class="card">LEDGER INTENTS<b id="intents">—</b></div><div class="card">PROCESSED FILLS<b id="fills">—</b></div></div></section>
+<section><h2>API MONITOR · Hyperliquid REST</h2><p id="api-note" class="muted">Изчаква се локална диагностика.</p><div class="cards">
+<div class="card">WEIGHT · 60 SEC (локално)<b id="api-weight">—</b></div><div class="card">% от 1200 (ориент.)<b id="api-pct">—</b></div><div class="card">PEAK · общ измерен<b id="api-peak">—</b></div><div class="card">WATCHER<b id="api-watch">—</b></div><div class="card">TRADING<b id="api-trade">—</b></div><div class="card">DASHBOARD (вкл. target)<b id="api-dash">—</b></div><div class="card">REST REQUESTS · 60 SEC<b id="api-requests">—</b></div><div class="card">HTTP 429 · 60 SEC<b id="api-429">—</b></div><div class="card">HTTP 429 · от зареждане<b id="api-429-all">—</b></div></div>
+<p id="api-last429" class="muted"></p><details><summary>Заявки по endpoint · последни 60 сек.</summary><div style="overflow:auto"><table><thead><tr><th>Модул</th><th>Endpoint</th><th>Заявки</th><th>Weight</th><th>Items</th><th>429</th><th>HTTP / network errors</th></tr></thead><tbody id="api-endpoints"></tbody></table></div></details><p class="muted">Измерва изпратени REST заявки само от този код, не общия IP бюджет. Допълнителното тегло по върнати items е консервативна оценка. Броячите са в RAM и се нулират при рестарт на съответния isolate. PEAK е максимумът на наблюдаваните общи снимки, не непрекъснат IP peak. Няма допълнителни заявки към Hyperliquid за монитора.</p></section>
 <section><h2>Реални отворени позиции · проследявани монети</h2><p id="positions-note" class="muted">Очаква се борсов snapshot.</p><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Посока</th><th>Цел трейдър</th><th>Наше потвърдено количество</th><th>Реално количество</th><th>P/L USD</th><th>Чакащ intent</th><th>Статус</th><th>Действие</th></tr></thead><tbody id="positions"><tr><td colspan="9">Няма данни</td></tr></tbody></table></div><p class="muted">Отворените позиции са първи, подредени по P/L от най-голяма загуба. P/L е нереализиран от Hyperliquid. CLOSE остава със съществуващите проверки.</p></section>
 <section><h2>Пропуснати сигнали · SKIPPED COINS</h2><p class="muted">Само монети с пропуснат сигнал, последна причина и общ брой пропуски. Данните се пазят отделно от „Последни събития“.</p><div style="overflow:auto"><table><thead><tr><th>Монета</th><th>Последна причина</th><th>Тип</th><th>Час</th><th>Брой</th></tr></thead><tbody id="skipped-coins"><tr><td colspan="5">Няма пропуснати сигнали</td></tr></tbody></table></div></section>
 <section><h2>Последни събития</h2><button id="copy-recent" type="button">Копирай всички събития</button> <span id="copy-recent-status" class="muted" role="status" aria-live="polite"></span><pre id="recent">—</pre></section>
@@ -3456,7 +3543,7 @@ function renderPositions(){
  const closingTasks=new Map((d.market_close_tasks||[]).map(t=>[t.coin,t]));
  const rows=[...new Set([...tracked.keys(),...real.keys(),...closingTasks.keys()])].map(coin=>({coin,p:tracked.get(coin),r:real.get(coin)}));
  rows.sort((a,b)=>Number(!!b.r)-Number(!!a.r)||(a.r&&b.r?((a.r.unrealized_usd??Infinity)-(b.r.unrealized_usd??Infinity)||a.coin.localeCompare(b.coin)):a.coin.localeCompare(b.coin)));
- $('positions-note').textContent=snap?'Реални позиции: '+real.size+' · snapshot: '+new Date(snap.captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'})+(positionSnapshotError||Date.now()-snap.captured_at>65000?' · ОСТАРЕЛИ ДАННИ':''):'Борсовите позиции все още не са потвърдени.';
+ $('positions-note').textContent=snap?'Реални позиции: '+real.size+' · snapshot: '+new Date(snap.captured_at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'})+(positionSnapshotError||Date.now()-snap.captured_at>75000?' · ОСТАРЕЛИ ДАННИ':''):'Борсовите позиции все още не са потвърдени.';
  $('positions').innerHTML=rows.map(({coin,p,r})=>{
   const pnl=r?.unrealized_usd;
   const pnlText=typeof pnl==='number'&&Number.isFinite(pnl)?(pnl>0?'+':pnl<0?'-':'')+'$'+Math.abs(pnl).toFixed(2):'—';
@@ -3466,7 +3553,7 @@ function renderPositions(){
 }
 
 async function refreshOverview(force=false){
- if(overviewBusy||(!force&&Date.now()-overviewLastFetch<30000))return;
+ if(overviewBusy||(!force&&Date.now()-overviewLastFetch<60000))return;
  overviewBusy=true;overviewLastFetch=Date.now();
  try{
   const o=await call('overview');
@@ -3485,6 +3572,21 @@ async function refreshOverview(force=false){
  }catch(e){positionSnapshotError=true;renderPositions();$('overview-note').textContent='OVERVIEW: '+String(e);}
  finally{overviewBusy=false;}
 }
+let apiMonitorBusy=false,apiMonitorLast=0;
+async function refreshApiMonitor(){
+ if(apiMonitorBusy||Date.now()-apiMonitorLast<10000)return;apiMonitorBusy=true;apiMonitorLast=Date.now();
+ try{const a=await call('api-monitor'),l=a.controller,w=a.source,complete=a.combined_weight!==null&&a.combined_weight!==undefined;
+  const all=[...(l?.endpoints||[]),...(complete?(w?.endpoints||[]):[])];const weight=mods=>all.filter(x=>mods.includes(x.module)).reduce((n,x)=>n+x.weight,0);
+  const num=x=>Number.isFinite(x)?String(x):'—';const sum=k=>complete?Number(l?.[k]||0)+Number(w?.[k]||0):null;
+  $('api-weight').textContent=complete?num(a.combined_weight)+' / 1200':'— (controller '+num(l?.weight)+')';$('api-pct').textContent=complete?(a.combined_weight/12).toFixed(1)+'%':'—';$('api-peak').textContent=complete?num(a.combined_sampled_peak):'—';
+  $('api-watch').textContent=complete?num(weight(['WATCHER'])):'—';$('api-trade').textContent=num(weight(['TRADING','LEGACY']));$('api-dash').textContent=complete?num(weight(['DASHBOARD','TARGET_DASHBOARD'])):'—';
+  $('api-requests').textContent=num(sum('requests'));$('api-429').textContent=num(sum('http429'));$('api-429-all').textContent=num(sum('http429_since_start'));
+  const ts=x=>x?new Date(x).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}):'—';
+  $('api-note').textContent=(complete?'Локална оценка · снимка '+ts(a.at)+' · разлика на прозорците '+(a.window_alignment_ms/1000).toFixed(1)+'s':'SOURCE MONITOR недостъпен/остарял · '+(a.source_error||'изчакване'))+' · Controller peak '+num(l?.peak_weight)+' · Source peak '+num(w?.peak_weight)+' · неизмерени response sizes '+num(sum('unknown_items'))+' · Controller от '+ts(l?.since)+' · Source от '+ts(w?.since);
+  $('api-last429').textContent=[l,w].filter(x=>x?.last429).map(x=>{const e=x.last429;return 'Последен 429: '+ts(e.at)+' · '+e.module+' / '+e.endpoint+' · local weight при отказ '+e.local_weight;}).join(' | ')||'Няма наблюдаван HTTP 429 от зареждането.';
+  $('api-endpoints').innerHTML=all.sort((x,y)=>y.weight-x.weight).map(x=>'<tr><td>'+esc(x.module)+'</td><td>'+esc(x.endpoint)+'</td><td>'+esc(x.requests)+'</td><td>'+esc(x.weight)+'</td><td>'+esc(x.items)+'</td><td>'+esc(x.http429)+'</td><td>'+esc(x.http_errors)+' / '+esc(x.network_errors)+'</td></tr>').join('')||'<tr><td colspan="7">Няма REST заявки в прозореца</td></tr>';
+ }catch(e){$('api-note').textContent='API MONITOR: '+String(e);for(const id of ['api-weight','api-pct','api-peak','api-watch','api-trade','api-dash','api-requests','api-429','api-429-all'])$(id).textContent='—';}finally{apiMonitorBusy=false;}
+}
 let refreshBusy=false,resetUiBusy=false,loggedIn=false;
 async function refresh(silent=false){if(refreshBusy)return;refreshBusy=true;try{const d=await call('status');$('mode').textContent=d.mode||'—';$('real').textContent=d.trading_enabled?'LIVE ACTIVE':(d.auto_execution_configured?'LIVE ARMED':'DRY RUN');$('coins').textContent=(d.coins||[]).length;$('intents').textContent=d.ledger_intents??'—';$('fills').textContent=d.processed_event_ids??'—';$('all').disabled=!(d.manual_close_enabled&&d.mode==='STOPPED');$('full-reset').disabled=resetUiBusy;$('start').disabled=!!d.reset_incomplete;if(d.reset_incomplete)$('connection').textContent='FULL RESET INCOMPLETE · повтори FULL RESET';positionStatus=d;renderPositions();const ms=d.maker_stats||{};
 $('maker-mode').textContent=d.maker_pending?'PENDING · '+d.maker_pending.coin:(d.maker_fallback_active?'ACTIVE':d.maker_test_active?'PILOT · NEW START REQUIRED':'OFF');
@@ -3492,14 +3594,14 @@ $('maker-missed').textContent=ms.missed??'—';$('maker-attempts').textContent=m
 $('fallback-attempts').textContent=ms.fallback_attempts??'—';$('fallback-recovered').textContent=ms.fallback_recovered??'—';$('fallback-partial').textContent=ms.fallback_partial??'—';$('fallback-missed').textContent=ms.actual_missed??'—';$('fallback-incomplete').textContent=ms.incomplete??'—';$('fallback-other').textContent=(ms.fallback_skipped??'—')+' / '+(ms.fallback_pending??'—');
 const skipped=Array.isArray(d.skipped_coins)?d.skipped_coins:[];
 $('skipped-coins').innerHTML=skipped.length?skipped.map(x=>'<tr><td><b>'+esc(x.coin)+'</b></td><td>'+esc(x.reason)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(new Date(x.at).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}))+'</td><td>'+esc(x.count)+'</td></tr>').join(''):'<tr><td colspan="5">Няма пропуснати сигнали</td></tr>';
-$('recent').textContent=JSON.stringify(d.recent||[],null,2);$('connection').textContent=d.reset_incomplete?'FULL RESET INCOMPLETE · повтори FULL RESET':'Връзка: СВЪРЗАН · '+(d.mode||'STATUS OK');void refreshOverview();if(!silent)$('message').textContent='Данните са обновени. LIVE изпълнението е '+(d.trading_enabled?'включено':'изключено')+'.';}catch(e){$('connection').textContent='Връзка: НЕСВЪРЗАН';$('message').textContent='Грешка при обновяването: '+String(e);}finally{refreshBusy=false;}}
+$('recent').textContent=JSON.stringify(d.recent||[],null,2);$('connection').textContent=d.reset_incomplete?'FULL RESET INCOMPLETE · повтори FULL RESET':'Връзка: СВЪРЗАН · '+(d.mode||'STATUS OK');void refreshOverview();void refreshApiMonitor();if(!silent)$('message').textContent='Данните са обновени. LIVE изпълнението е '+(d.trading_enabled?'включено':'изключено')+'.';}catch(e){$('connection').textContent='Връзка: НЕСВЪРЗАН';$('message').textContent='Грешка при обновяването: '+String(e);}finally{refreshBusy=false;}}
 async function control(action){try{const status=await call('status');const live=action==='start'&&status.auto_execution_configured;if(!confirm(live?'ВНИМАНИЕ: START ще изпраща РЕАЛНИ поръчки в Hyperliquid. Продължи?':action==='start'?'Стартирай DRY RUN синхронизацията?':'STOP спира новите ордери, но НЕ затваря позиции. Продължи?'))return;if(live&&!confirm('ПОТВЪРДИ ОТНОВО: реална търговия с 10x ливъридж.'))return;await call(action,'POST',live?{confirm:'START_REAL_HYPERLIQUID_COPY'}:{});overviewLastFetch=0;await refresh();}catch(e){$('message').textContent='Грешка: '+String(e);}}
 $('sync').onclick=async()=>{try{const d=await call('sync','POST');$('message').textContent=JSON.stringify(d,null,2);await refresh();}catch(e){$('message').textContent=String(e);}};async function connect(){try{await call('login','POST');loggedIn=true;$('token').value='';await refresh();}catch(e){$('message').textContent=String(e);}}
 $('connect').onclick=connect;$('token').addEventListener('keydown',e=>{if(e.key==='Enter')connect();});
 $('logout').onclick=async()=>{try{await call('logout','POST');loggedIn=false;$('token').value='';location.reload();}catch(e){$('message').textContent=String(e);}};
 (async()=>{try{await call('status');loggedIn=true;await refresh(true);}catch(e){loggedIn=false;}})();$('refresh').onclick=()=>refresh(false);$('start').onclick=()=>control('start');$('stop').onclick=()=>control('stop');
 // UI-only poll: GET /status, no manual /sync or Hyperliquid calls.
-setInterval(()=>{if(!resetUiBusy && loggedIn && document.visibilityState==='visible')void refresh(true);},5000);
+setInterval(()=>{if(!resetUiBusy && loggedIn && document.visibilityState==='visible')void refresh(true);},10000);
 async function closeCommand(action,coin){
  if(!confirm('РЕАЛНА ПОРЪЧКА: '+action+' '+(coin||'ALL')+'. Копирането трябва да е спряно. Продължи?'))return;
  if(!confirm('ПОТВЪРДИ ОТНОВО: затваряне на реални позиции в Hyperliquid.'))return;
@@ -3551,8 +3653,8 @@ export async function serveLiveCopyDashboard(request:Request,env:LiveDashboardEn
  }
  if(!secret||(!bearer&&!(await validSession(request,secret))))return json({ok:false,error:'UNAUTHORIZED'},401);
  if(!bearer&&request.method!=='GET'&&request.headers.get('origin')!==url.origin)return json({ok:false,error:'ORIGIN_REJECTED'},403);
- if(!['status','overview','accounting-history','accounting-rebuild','capital-100','start','stop','sync','account','close','close-all','full-reset'].includes(action))return json({ok:false,error:'NOT_CONNECTED',detail:'Manual close requires STOP, both server-side flags and explicit confirmation.'},501);
- if((['status','overview','accounting-history'].includes(action)&&request.method!=='GET')||(!['status','overview','accounting-history'].includes(action)&&request.method!=='POST'))return json({ok:false,error:'METHOD_NOT_ALLOWED'},405);
+ if(!['status','overview','api-monitor','accounting-history','accounting-rebuild','capital-100','start','stop','sync','account','close','close-all','full-reset'].includes(action))return json({ok:false,error:'NOT_CONNECTED',detail:'Manual close requires STOP, both server-side flags and explicit confirmation.'},501);
+ if((['status','overview','api-monitor','accounting-history'].includes(action)&&request.method!=='GET')||(!['status','overview','api-monitor','accounting-history'].includes(action)&&request.method!=='POST'))return json({ok:false,error:'METHOD_NOT_ALLOWED'},405);
  if(!env.LIVE_COPY_CONTROLLER)return json({ok:false,error:'CONTROLLER_BINDING_MISSING'},503);
  try{const id=env.LIVE_COPY_CONTROLLER.idFromName('live-copy-v23');const stub=env.LIVE_COPY_CONTROLLER.get(id);const upstream=await stub.fetch(new Request('https://live-copy.internal/'+action,{method:request.method,headers:{authorization:`Bearer ${env.LIVE_COPY_ADMIN_TOKEN}`,...(request.method==='POST'?{'content-type':'application/json'}:{})},...(request.method==='POST'?{body:await request.text()}:{})}));return new Response(upstream.body,{status:upstream.status,headers:{'content-type':'application/json','cache-control':'no-store'}});}catch(e){return json({ok:false,error:'CONTROLLER_UNAVAILABLE',detail:String(e)},503);}
 }
@@ -3587,16 +3689,17 @@ function newPreLive():PreLiveState{return{cash:INITIAL,positions:{},ignored:{},g
 type SourceResumeCheckpoint={at:number;from:number;id:string;targets:Record<string,number>;discarded_virtual_coins:string[]};
 type Session={fastResumeFloor?:number;fastResumeCount?:number;fastResumeLast?:SourceResumeCheckpoint;fastResumePending?:SourceResumeCheckpoint;fillRateFailures?:number;fillLastEndpoint?:string;fillAuxError?:string|null;fillLastMidsPoll?:number;fillScanNextMs?:number;fillScanWindowMs?:number;fillRetryAfter?:number;lastFillPoll?:number;preLive?:PreLiveState;preLive2?:PreLiveState;szDecimals?:Record<string,number>;id:string;active:boolean;started:number;cursor:number;cash:number;initial:number;positions:Record<string,Position>;baseline:Record<string,number>;ignored:Record<string,boolean>;lastPrice:Record<string,number>;fills:number;skipped:number;turnover:number;fees:number;gross:number;closed:number;wins:number;losses:number;errors:string[];lastPoll:number;lastError:string|null;orders?:Record<string,WatchOrder>;ordersLastPoll?:number;ordersLastError?:string|null;orderChanges?:number;accuracyEligible?:number;accuracyMatched?:number;accuracyGaps?:number;makerFills?:number;takerFills?:number;unknownFills?:number;mirrorOrders?:Record<string,MirrorOrder>;mirrorMatches?:number;mirrorUnmatched?:number;mirrorFills?:MirrorFill[];mirrorScale?:Record<string,number>;mirrorPositions?:Record<string,MirrorPosition>;mirrorRealized?:number;mirrorFees?:number;gapPending?:Record<string,{tradeId:string;fillId:string;at:number;coin:string;price:number;position:Position;record:any}>;};
 function fresh():Session{return{id:'MC-'+Date.now(),active:false,started:Date.now(),cursor:Date.now(),cash:INITIAL,initial:INITIAL,positions:{},baseline:{},ignored:{},lastPrice:{},fills:0,skipped:0,turnover:0,fees:0,gross:0,closed:0,wins:0,losses:0,errors:[],lastPoll:0,lastError:null,orders:{},ordersLastPoll:0,ordersLastError:null,orderChanges:0,accuracyEligible:0,accuracyMatched:0,accuracyGaps:0,makerFills:0,takerFills:0,unknownFills:0,mirrorOrders:{},mirrorMatches:0,mirrorUnmatched:0,mirrorFills:[],mirrorScale:{},mirrorPositions:{},mirrorRealized:0,mirrorFees:0,preLive:newPreLive(),preLive2:newPreLive(),szDecimals:{}};}
-async function info(body:any){
-  const r=await fetch(INFO,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+async function info(body:any,module:HLApiModule='WATCHER'){
+  const r=await hlMeasuredFetch(hlSourceMeter,module,INFO,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
   if(!r.ok){const e:any=Error('HL_HTTP_'+r.status);const h=r.headers.get('Retry-After');if(h){const n=Number(h);e.retryMs=Number.isFinite(n)?Math.max(0,n*1000):Math.max(0,Date.parse(h)-Date.now());}throw e;}
-  return r.json() as Promise<any>;
+  return hlMeasuredJson(r);
 }
 function watchRateDelayMs(failures:number,retryMs?:number):number {
   const bounded=90_000*2**Math.max(0,Math.min(3,failures-1));
   return Math.max(Math.min(600_000,bounded),Number.isFinite(retryMs)?Math.max(0,retryMs!):0);
 }
 const inFlightPolls=new WeakMap<object,Promise<void>>();
+const targetPositionCache=new WeakMap<object,{data?:any;nextAt:number;inFlight?:Promise<any>;error?:string}>();
 export class MultiCoinEngine {
   constructor(private storage:any,private db:any){}
   async get():Promise<Session|null>{return (await this.storage.get('multiCoinV1'))||null;}
@@ -4159,7 +4262,21 @@ export class MultiCoinEngine {
 
   // Read-only target position observer. Separate key: never mutates the virtual session.
   async targetPositions(){
-    const state:any=await info({type:'clearinghouseState',user:MC_WALLET});
+    let c=targetPositionCache.get(this.storage);if(!c){c={nextAt:0};targetPositionCache.set(this.storage,c);}
+    if(c.inFlight)return c.inFlight;
+    const stale=(reason:string)=>{if(!c!.data)throw Error(reason);return {...c!.data,cached:true,stale:true,cache_error:reason};};
+    if(Date.now()<c.nextAt)return c.error?stale(c.error):c.data?{...c.data,cached:true,stale:false}:stale('TARGET_CACHE_COOLDOWN');
+    c.nextAt=Date.now()+60_000;
+    c.inFlight=(async()=>{try{
+      const session=await this.get();
+      if((session?.fillRetryAfter||0)>Date.now()){c!.nextAt=Math.max(c!.nextAt,session!.fillRetryAfter!);throw Error('WATCHER_RATE_BACKOFF');}
+      c!.data=await this.targetPositionsFresh();c!.error=undefined;return {...c!.data,cached:false,stale:false};
+    }catch(e){c!.error=String(e);if(/HL_HTTP_429/.test(c!.error)){const retry=Number((e as any)?.retryMs);c!.nextAt=Math.max(c!.nextAt,Date.now()+watchRateDelayMs(1,retry));}return stale(c!.error);}finally{c!.inFlight=undefined;}})();
+    return c.inFlight;
+  }
+  private async targetPositionsFresh(){
+    const state:any=await info({type:'clearinghouseState',user:MC_WALLET},'TARGET_DASHBOARD');
+    if(!Array.isArray(state?.assetPositions))throw Error('TARGET_INVALID_SNAPSHOT');
     const now=Date.now();
     const prior:Record<string,any>=(await this.storage.get('mcTargetPositionObserverV1'))||{};
     const next:Record<string,any>={};
@@ -5236,12 +5353,12 @@ export class TraderWatch {
   }
 
   private async info(body: unknown): Promise<any> {
-    const r = await fetch(INFO_URL, {
+    const r = await hlMeasuredFetch(hlSourceMeter,'WATCHER',INFO_URL, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
     if (!r.ok) throw new Error('HYPERLIQUID_INFO_HTTP_' + r.status);
-    return r.json();
+    return hlMeasuredJson(r);
   }
 
   // Retain snapshots across newer polls. A 30-second poll must not overwrite
@@ -5939,6 +6056,10 @@ export class TraderWatch {
   private async fetchCore(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if(path==='/multi/api-monitor-v1'){
+      if(request.method!=='GET'||!this.env.LIVE_COPY_ADMIN_TOKEN||request.headers.get('authorization')!==`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`)return response({ok:false,error:'UNAUTHORIZED'},401);
+      return response({ok:true,monitor:hlSourceMeter.snapshot()});
+    }
     if(path==='/multi/source-health-v1'){
       if(request.method!=='GET'||!this.env.LIVE_COPY_ADMIN_TOKEN||request.headers.get('authorization')!==`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`)return response({ok:false,error:'UNAUTHORIZED'},401);
       const multi=new MultiCoinEngine(this.ctx.storage,this.env.DB);const mc=await multi.get();
