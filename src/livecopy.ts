@@ -1,4 +1,5 @@
-// STAGE18 V3.3: opt-in HTTPS read-only VPS route for MultiCoin WATCHER only. No fallback to DIRECT; respect upstream Retry-After.
+// STAGE18 V3.4: independent full read proxy switch for LIVE COPY controller and target dashboard. Exchange writes remain DIRECT; no direct fallback on proxy errors.
+// V3.3: WATCHER proxy route retained.
 // STAGE18 MAKER FIRST V3.2: bounded per-coin source recovery for terminal ALO only; original deadline and one IOC fence retained.
 // STAGE18 MAKER FIRST V3.1: unified margin fix, bounded shortage verification, ledger-based diagnostics.
 // STAGE18 MAKER FIRST V3: one bounded snapshot retry, early cap guard, affordable entries/adds, quiet logs.
@@ -26,6 +27,9 @@
 // Local isolate counters; no storage or D1 writes per request. No credentials/body logged.
 // Rolling 60 one-second buckets; count requests at dispatch, including rejected HTTP calls.
 type HLApiModule='TRADING'|'DASHBOARD'|'WATCHER'|'TARGET_DASHBOARD'|'LEGACY';
+type HLReadProxyEnv={HL_WATCH_PROXY_MODE?:string;HL_WATCH_PROXY_URL?:string;HL_WATCH_PROXY_TOKEN?:string;HL_READ_PROXY_MODE?:string};
+type HLRoute='DIRECT'|'PROXY';
+function hlReadProxyRoute(env:HLReadProxyEnv={}){const mode=String(env.HL_READ_PROXY_MODE||'DIRECT').trim().toUpperCase();return mode==='DIRECT'||mode==='PROXY'?mode:'INVALID';}
 type HLApiCount={requests:number;weight:number;http429:number;http_errors:number;network_errors:number;items:number;unknown_items:number};
 type HLApiBucket={sec:number;rows:Map<string,HLApiCount>};
 const hlCount=():HLApiCount=>({requests:0,weight:0,http429:0,http_errors:0,network_errors:0,items:0,unknown_items:0});
@@ -44,19 +48,19 @@ function hlApiCost(url:string,init:RequestInit){
 }
 class HLApiMonitor {
   readonly since=Date.now();private slots:HLApiBucket[]=Array.from({length:60},()=>({sec:-1,rows:new Map()}));
-  private peak=0;private total429=0;private last429:{at:number;module:HLApiModule;endpoint:string;local_weight:number}|null=null;
+  private peak=0;private total429=0;private last429:{at:number;module:HLApiModule;endpoint:string;local_weight:number;route:HLRoute;origin:string}|null=null;
   private total(now=Date.now()){const sec=Math.floor(now/1000);let w=0;for(const b of this.slots)if(b.sec<=sec&&b.sec>sec-60)for(const r of b.rows.values())w+=r.weight;return w;}
   private bump(){this.peak=Math.max(this.peak,this.total());}
-  begin(module:HLApiModule,url:string,init:RequestInit){
+  begin(module:HLApiModule,url:string,init:RequestInit,route:HLRoute){
     const spec=hlApiCost(url,init),sec=Math.floor(Date.now()/1000),idx=sec%60;
     let b=this.slots[idx];if(b.sec!==sec)this.slots[idx]=b={sec,rows:new Map()};
-    const key=module+'|'+spec.endpoint;let row=b.rows.get(key);if(!row){row=hlCount();b.rows.set(key,row);}
+    const key=module+'|'+spec.endpoint+'|'+route;let row=b.rows.get(key);if(!row){row=hlCount();b.rows.set(key,row);}
     row.requests++;row.weight+=spec.base;this.bump();
-    return {row,spec,module,settled:false};
+    return {row,spec,module,route,settled:false};
   }
-  response(t:ReturnType<HLApiMonitor['begin']>,status:number){
+  response(t:ReturnType<HLApiMonitor['begin']>,status:number,origin:string){
     if(status>=400)t.row.http_errors++;
-    if(status===429){t.row.http429++;this.total429++;this.last429={at:Date.now(),module:t.module,endpoint:t.spec.endpoint,local_weight:this.total()};}
+    if(status===429){t.row.http429++;this.total429++;this.last429={at:Date.now(),module:t.module,endpoint:t.spec.endpoint,local_weight:this.total(),route:t.route,origin};}
     if(status>=200&&status<300&&t.spec.per)t.row.unknown_items++;
   }
   items(t:ReturnType<HLApiMonitor['begin']>,data:any){
@@ -67,17 +71,34 @@ class HLApiMonitor {
   }
   snapshot(){const at=Date.now(),sec=Math.floor(at/1000),rows=new Map<string,HLApiCount>();
     for(const b of this.slots)if(b.sec<=sec&&b.sec>sec-60)for(const [k,v] of b.rows){let row=rows.get(k);if(!row){row=hlCount();rows.set(k,row);}hlAdd(row,v);}
-    const endpoints=[...rows].map(([key,v])=>{const [module,endpoint]=key.split('|');return {module,endpoint,...v};}).sort((a,b)=>b.weight-a.weight);
+    const endpoints=[...rows].map(([key,v])=>{const [module,endpoint,route]=key.split('|');return {module,endpoint,route,...v};}).sort((a,b)=>b.weight-a.weight);
     const total=hlCount();for(const e of endpoints)hlAdd(total,e);
     return {at,since:this.since,window_seconds:60,weight:total.weight,requests:total.requests,http429:total.http429,http_errors:total.http_errors,network_errors:total.network_errors,unknown_items:total.unknown_items,peak_weight:Math.max(this.peak,total.weight),http429_since_start:this.total429,last429:this.last429,endpoints};
   }
 }
 const hlControllerMeter=new HLApiMonitor(),hlSourceMeter=new HLApiMonitor();
 const hlTrackedResponses=new WeakMap<Response,{meter:HLApiMonitor;ticket:ReturnType<HLApiMonitor['begin']>}>();
-async function hlMeasuredFetch(meter:HLApiMonitor,module:HLApiModule,url:string,init:RequestInit){
-  const t=meter.begin(module,url,init);let r:Response;
+async function hlMeasuredFetch(meter:HLApiMonitor,module:HLApiModule,url:string,init:RequestInit,route:HLRoute='DIRECT'){
+  const t=meter.begin(module,url,init,route);let r:Response;
   try{r=await fetch(url,init);}catch(e){t.row.network_errors++;throw e;}
-  meter.response(t,r.status);if(r.ok&&t.spec.per)hlTrackedResponses.set(r,{meter,ticket:t});return r;
+  meter.response(t,r.status,route==='PROXY'?(r.headers.get('x-hl-proxy-origin')==='hyperliquid'?'HYPERLIQUID':'PROXY_OR_TUNNEL'):'DIRECT_UNVERIFIED');if(r.ok&&t.spec.per)hlTrackedResponses.set(r,{meter,ticket:t});return r;
+}
+// Only the exact public read endpoint can be redirected. Never forward a signed write,
+// credentials from the incoming request, or a redirect to another host.
+async function hlRoutedReadFetch(meter:HLApiMonitor,module:HLApiModule,url:string,init:RequestInit,env:HLReadProxyEnv,mode:string=hlReadProxyRoute(env)){
+  if(url!=='https://api.hyperliquid.xyz/info')return hlMeasuredFetch(meter,module,url,init);
+  if(mode==='INVALID')throw Error('READ_PROXY_INVALID_MODE');
+  if(mode==='DIRECT')return hlMeasuredFetch(meter,module,url,init);
+  if(mode!=='PROXY'||init.method!=='POST'||typeof init.body!=='string')throw Error('READ_PROXY_INVALID_REQUEST');
+  const token=env.HL_WATCH_PROXY_TOKEN||'';let target:URL;
+  try{target=new URL(env.HL_WATCH_PROXY_URL||'');}catch{throw Error('READ_PROXY_INVALID_URL');}
+  if(target.protocol!=='https:'||target.username||target.password||target.search||target.hash||target.pathname!=='/info'||target.port||target.hostname==='api.hyperliquid.xyz'||token.length<32||/\s/.test(token))throw Error('READ_PROXY_INVALID_CONFIG');
+  return hlMeasuredFetch(meter,module,target.toString(),{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+token},body:init.body,redirect:'manual',signal:AbortSignal.timeout(15000)},'PROXY');
+}
+async function hlLegacyReadFetch(meter:HLApiMonitor,module:HLApiModule,url:string,init:RequestInit,env:HLReadProxyEnv){
+  const r=await hlRoutedReadFetch(meter,module,url,init,env);
+  if(hlReadProxyRoute(env)==='PROXY'&&r.headers.get('x-hl-proxy-origin')!=='hyperliquid')throw Error(r.status===429?'HYPERLIQUID_HTTP_429:PROXY_OR_TUNNEL':'READ_PROXY_TRANSPORT_HTTP_'+r.status);
+  return r;
 }
 function hlMeasureParsed(r:Response,data:any){const t=hlTrackedResponses.get(r);if(t){t.meter.items(t.ticket,data);hlTrackedResponses.delete(r);}return data;}
 async function hlMeasuredJson(r:Response){return hlMeasureParsed(r,await r.json());}
@@ -461,7 +482,7 @@ const EXCHANGE = 'https://api.hyperliquid.xyz/exchange';
 const DEFAULT_MIN_NOTIONAL = LIVE_COPY_MIN_ORDER_NOTIONAL_USD; // strategy's conservative threshold, not exchange guarantee
 const MAX_PRICE_DEVIATION = 0.0075;
 const NONCE_LOCK = new Map<string, number>(); // worker-isolate only; DO must serialize requests
-export interface LiveCopyEnv {
+export interface LiveCopyEnv extends HLReadProxyEnv {
   HYPERLIQUID_API_PRIVATE_KEY?: string;
   HYPERLIQUID_MASTER_ACCOUNT?: string;
   LIVE_COPY_TRADING_ENABLED?: string;
@@ -486,25 +507,28 @@ const normalizeKey = (x?: string) => x ? (x.startsWith('0x') ? x : `0x${x}`) : '
 let liveCopyRateUntil=0;
 export function liveCopyRateDeadline(){return liveCopyRateUntil;}
 export function restoreLiveCopyRateDeadline(until:number){if(Number.isFinite(until))liveCopyRateUntil=Math.max(liveCopyRateUntil,until);}
-export async function guardedLiveCopyFetch(url:string,init:RequestInit,module:HLApiModule='TRADING'):Promise<Response>{
+export async function guardedLiveCopyFetch(url:string,init:RequestInit,module:HLApiModule='TRADING',env:HLReadProxyEnv={}):Promise<Response>{
   if(Date.now()<liveCopyRateUntil)throw Error('HYPERLIQUID_HTTP_429:LOCAL_BACKOFF');
-  const response=await hlMeasuredFetch(hlControllerMeter,module,url,init);
+  const response=await hlRoutedReadFetch(hlControllerMeter,module,url,init,env);
   if(response.status===429){
     const retry=response.headers.get('Retry-After');
     const seconds=retry!==null?Number(retry):NaN;
     const retryAt=Number.isFinite(seconds)?Date.now()+Math.max(0,seconds)*1000:Date.parse(retry||'');
     liveCopyRateUntil=Math.max(liveCopyRateUntil,Date.now()+60_000,Number.isFinite(retryAt)?retryAt:0);
   }
+  if(url===INFO&&hlReadProxyRoute(env)==='PROXY'&&response.headers.get('x-hl-proxy-origin')!=='hyperliquid'){
+    throw Error(response.status===429?'HYPERLIQUID_HTTP_429:PROXY_OR_TUNNEL':'READ_PROXY_TRANSPORT_HTTP_'+response.status);
+  }
   return response;
 }
-const post = async (url: string, body: unknown,module:HLApiModule='TRADING') => {
-  const r = await guardedLiveCopyFetch(url, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify(body) },module);
+const post = async (url: string, body: unknown,module:HLApiModule='TRADING',env:HLReadProxyEnv={}) => {
+  const r = await guardedLiveCopyFetch(url, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify(body) },module,env);
   const raw = await r.text();
   let data: any; try { data = JSON.parse(raw); } catch { if(!r.ok)throw Error(`HYPERLIQUID_HTTP_${r.status}:${raw.slice(0,120)}`); throw Error(`NON_JSON_RESPONSE_${r.status}`); }
   if (!r.ok) throw Error(`HYPERLIQUID_HTTP_${r.status}:${JSON.stringify(data).slice(0,250)}`);
   return hlMeasureParsed(r,data);
 };
-const info = (body: unknown,module:HLApiModule='TRADING') => post(INFO, body,module);
+const info = (body: unknown,module:HLApiModule='TRADING',env:HLReadProxyEnv={}) => post(INFO, body,module,env);
 const decimalQty = (q: number, decimals: number) => {
   const factor = 10 ** decimals;
   return Math.floor((q + 1e-12) * factor) / factor;
@@ -553,7 +577,7 @@ function validLiveCopyMeta(value:any):boolean{
   return Array.isArray(value?.universe)&&value.universe.length>0&&value.universe.every((a:any)=>
     typeof a?.name==='string'&&Number.isInteger(a.szDecimals)&&a.szDecimals>=0&&a.szDecimals<=8);
 }
-export async function cachedLiveCopyMeta(storage?:MetaStorage,module:HLApiModule='TRADING'):Promise<any>{
+export async function cachedLiveCopyMeta(storage?:MetaStorage,module:HLApiModule='TRADING',env:HLReadProxyEnv={}):Promise<any>{
   if(liveCopyMetaCache && Date.now()<liveCopyMetaCache.expiresAt)return liveCopyMetaCache.value;
   if(!liveCopyMetaInFlight)liveCopyMetaInFlight=(async()=>{
     const stored=storage?await storage.get<{at:number;universe:any[]}>(SHARED_META_KEY):undefined;
@@ -561,7 +585,7 @@ export async function cachedLiveCopyMeta(storage?:MetaStorage,module:HLApiModule
       liveCopyMetaCache={value:{universe:stored.universe},expiresAt:stored.at+SHARED_META_TTL};
       return liveCopyMetaCache.value;
     }
-    const value=await info({type:'meta'},module);
+    const value=await info({type:'meta'},module,env);
     if(!validLiveCopyMeta(value))throw Error('META_INVALID_RESPONSE');
     const at=Date.now();
     if(storage)await storage.put(SHARED_META_KEY,{at,universe:value.universe});
@@ -569,8 +593,8 @@ export async function cachedLiveCopyMeta(storage?:MetaStorage,module:HLApiModule
   })().finally(()=>{liveCopyMetaInFlight=null;});
   return liveCopyMetaInFlight;
 }
-export async function resolveCoinLeverage(coin:string,storage?:MetaStorage):Promise<{preferredLeverage:number;maxLeverage:number;selectedLeverage:number}>{
-  const meta=await cachedLiveCopyMeta(storage);
+export async function resolveCoinLeverage(coin:string,storage?:MetaStorage,env:HLReadProxyEnv={}):Promise<{preferredLeverage:number;maxLeverage:number;selectedLeverage:number}>{
+  const meta=await cachedLiveCopyMeta(storage,'TRADING',env);
   const asset=(meta?.universe||[]).find((a:any)=>a?.name===coin);
   const maxLeverage=Number(asset?.maxLeverage);
   if(!Number.isFinite(maxLeverage)||maxLeverage<1)
@@ -581,8 +605,8 @@ export async function resolveCoinLeverage(coin:string,storage?:MetaStorage):Prom
 export async function readLiveAccount(env: LiveCopyEnv,storage?:MetaStorage,module:HLApiModule='TRADING') {
   const master = env.HYPERLIQUID_MASTER_ACCOUNT?.trim() || '';
   if (!validAddress(master)) throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');
-  const meta=await cachedLiveCopyMeta(storage,module);
-  const state=await info({type:'clearinghouseState',user:master},module);
+  const meta=await cachedLiveCopyMeta(storage,module,env);
+  const state=await info({type:'clearinghouseState',user:master},module,env);
   if(!Array.isArray(state?.assetPositions)||!Array.isArray(meta?.universe)||!meta.universe.length||state.assetPositions.some((e:any)=>!e?.position||typeof e.position.coin!=='string'||e.position.szi===null||e.position.szi===''||!Number.isFinite(Number(e.position.szi))))throw Error('INVALID_ACCOUNT_SNAPSHOT');
   const positions = state.assetPositions.map((entry:any) => {
     const p = entry.position || {};
@@ -697,7 +721,7 @@ export async function cancelJournaledMaker(env:LiveCopyEnv, assetId:number, cloi
     throw Error('MAKER_CANCEL_INVALID_IDENTITY');
   return sendAction({type:'cancelByCloid',cancels:[{asset:assetId,cloid}]},key as `0x${string}`,master);
 }
-export async function makerInfo(body:unknown){return info(body);}
+export async function makerInfo(body:unknown,env:HLReadProxyEnv={}){return info(body,'TRADING',env);}
 
 }
 
@@ -908,7 +932,7 @@ export class LiveCopyControllerStage7 {
         return json({ok:true,bootstrapped:true,session:cursor.session,rowid:cursor.rowid,processed:0,trading_enabled:this.liveEnabled()});
       }
       const rows=await this.env.DB.prepare('SELECT rowid,session_id,fill_id,at,coin,payload FROM mc_watch_events WHERE rowid>? ORDER BY rowid ASC LIMIT 100').bind(cursor.rowid).all<{rowid:number;session_id:string;fill_id:string;at:number;coin:string;payload:string}>();
-      const metadata=await (async()=>{try{const r=await hlMeasuredFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'meta'})});if(!r.ok)throw Error('META_HTTP_'+r.status);return await r.json() as any;}catch{return null;}})();
+      const metadata=await (async()=>{try{const r=await hlLegacyReadFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'meta'})},this.env);if(!r.ok)throw Error('META_HTTP_'+r.status);return await r.json() as any;}catch{return null;}})();
       if(!metadata?.universe)return json({ok:false,error:'METADATA_UNAVAILABLE',cursor},503);
       const precisions=new Map<string,number>(metadata.universe.map((a:any)=>[a.name,a.szDecimals]));
       let processed=0,ignored=0;let failure:any=null;
@@ -957,7 +981,7 @@ export class LiveCopyControllerStage7 {
       // Fetch fresh mark prices from exchange; entry price is NOT a current reference.
       exchange.positions=async()=>{
         const a=await readLiveAccount(this.env);
-        const r=await hlMeasuredFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
+        const r=await hlLegacyReadFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})},this.env);
         if(!r.ok)throw Error('MID_PRICES_UNAVAILABLE');
         const mids=await r.json() as Record<string,string>;
         return a.positions.map((p:any)=>{
@@ -1012,7 +1036,7 @@ export class LiveCopyControllerStage7 {
     let markPrice:number;
     try{
       account=await readLiveAccount(this.env);
-      const r=await hlMeasuredFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
+      const r=await hlLegacyReadFetch(hlControllerMeter,'LEGACY','https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})},this.env);
       if(!r.ok)throw Error('MARK_PRICE_HTTP_'+r.status);
       const mids=await r.json() as Record<string,string>;
       markPrice=Number(mids[coin]);
@@ -1066,7 +1090,7 @@ namespace M_live_copy_controller_v2_3_stage15 {
   const resolveCoinLeverage = M_live_copy_execution_v2_3.resolveCoinLeverage;
   const executeLiveIoc = M_live_copy_execution_v2_3.executeLiveIoc;
   const sharedMeta = M_live_copy_execution_v2_3.cachedLiveCopyMeta;
-  const guardedHLFetch = M_live_copy_execution_v2_3.guardedLiveCopyFetch;
+
   const rateDeadline = M_live_copy_execution_v2_3.liveCopyRateDeadline;
   const restoreRateDeadline = M_live_copy_execution_v2_3.restoreLiveCopyRateDeadline;
   type LiveCopyEnv = M_live_copy_execution_v2_3.LiveCopyEnv;
@@ -1172,6 +1196,9 @@ function makerFallbackQtyV2(input:{remaining:number;target:number;scale:number;o
   return {qty,targetRoom,coinRoom,marginRoom};
 }
 export class LiveCopyControllerStage7 {
+  private guardedHLFetch(url:string,init:RequestInit,module:HLApiModule='TRADING'){
+    return M_live_copy_execution_v2_3.guardedLiveCopyFetch(url,init,module,this.env);
+  }
   // Intentionally volatile: a DO restart/hibernation revokes LIVE permission.
   private liveArmAt:number|null=null;
   private markCache:{at:number;mids:Record<string,string>}|null=null;
@@ -1179,7 +1206,7 @@ export class LiveCopyControllerStage7 {
   // Shared balance semantics; standard perp and unified USDC collateral differ.
   private async overviewBalances(account:Awaited<ReturnType<typeof readLiveAccount>>,displayInfo?: (type:string)=>Promise<any>,module:HLApiModule='DASHBOARD'){
     const info=async(type:string)=>{
-      const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:account.masterAccount})},module);
+      const r=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:account.masterAccount})},module);
       if(!r.ok)throw Error('OVERVIEW_'+type+'_HTTP_'+r.status);
       return await r.json() as any;
     };
@@ -1245,7 +1272,7 @@ export class LiveCopyControllerStage7 {
   private async overviewInfo(wallet:string,type:string,extra:any={}){
     const blocked=await this.overviewBlocked();if(blocked)throw Error('OVERVIEW_DEFERRED:'+blocked);
     try{
-      const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:wallet,...extra})},'DASHBOARD');
+      const r=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:wallet,...extra})},'DASHBOARD');
       if(!r.ok)throw Error('OVERVIEW_'+type+'_HTTP_'+r.status);
       return await hlMeasuredJson(r);
     }catch(e){await this.overviewNote429(e);throw e;}
@@ -1394,7 +1421,7 @@ export class LiveCopyControllerStage7 {
     const required=notional/leverage;
     if(!Number.isFinite(required)||required<=0||!Number.isFinite(leverage)||leverage<1)throw Error('INVALID_ENTRY_MARGIN');
     const wallet=account.masterAccount.toLowerCase(),now=Date.now();
-    const tradeInfo=(type:string)=>M_live_copy_execution_v2_3.makerInfo({type,user:account.masterAccount});
+    const tradeInfo=(type:string)=>M_live_copy_execution_v2_3.makerInfo({type,user:account.masterAccount},this.env);
     let cached=this.marginModeCache;
     if(!cached||cached.wallet!==wallet||now-cached.at>=60_000||now<cached.at){
       const mode=await tradeInfo('userAbstraction');
@@ -1416,7 +1443,7 @@ export class LiveCopyControllerStage7 {
     // Compare the side-specific exchange limits only under the intended leverage.
     if(available+1e-9<required){
       try{
-        const x:any=await M_live_copy_execution_v2_3.makerInfo({type:'activeAssetData',user:account.masterAccount,coin});
+        const x:any=await M_live_copy_execution_v2_3.makerInfo({type:'activeAssetData',user:account.masterAccount,coin},this.env);
         const ix=side==='BUY'?0:1;
         const num=(v:any)=>v===null||v===undefined||v===''?NaN:Number(v);
         const cash=num(x?.availableToTrade?.[ix]),size=num(x?.maxTradeSzs?.[ix]);
@@ -1457,7 +1484,7 @@ export class LiveCopyControllerStage7 {
     const prior=await this.lifetimeSaved();
     if(prior&&(prior.start_ms!==start||prior.initial_unrealized_usd!==initialUnreal||prior.initial_flat!==true)&&body.replace_baseline!==true)throw Error('ACCOUNTING_BASELINE_ALREADY_SAVED_CONFIRM_CHANGE');
     const end=Date.now();let requests=0;const warnings:string[]=[];
-    const info=async(type:string,extra:any={})=>{if(++requests>40)throw Error('ACCOUNTING_REQUEST_BUDGET_EXCEEDED');const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user,...extra})},'DASHBOARD');if(!r.ok)throw Error('ACCOUNTING_'+type+'_HTTP_'+r.status);return await hlMeasuredJson(r);};
+    const info=async(type:string,extra:any={})=>{if(++requests>40)throw Error('ACCOUNTING_REQUEST_BUDGET_EXCEEDED');const r=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user,...extra})},'DASHBOARD');if(!r.ok)throw Error('ACCOUNTING_'+type+'_HTTP_'+r.status);return await hlMeasuredJson(r);};
     const num=(v:any,label:string)=>{if(v===null||v===undefined||v===''||!Number.isFinite(Number(v)))throw Error('INVALID_ACCOUNTING_NUMBER:'+label);return Number(v);};
     // Inclusive time ranges split into disjoint windows; no lost fills at a page boundary.
     // At 500 returned rows assume a possible cap even for endpoints allowing 2000.
@@ -1589,7 +1616,7 @@ export class LiveCopyControllerStage7 {
   private readonly RATE_KEY='live_copy_v23_stage15_read_rate_retry_after';
   private async markMids():Promise<Record<string,string>>{
     if(this.markCache&&Date.now()-this.markCache.at<2000)return this.markCache.mids;
-    const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
+    const r=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
     if(!r.ok)throw Error('MARK_PRICE_HTTP_'+r.status);
     const mids=await r.json() as Record<string,string>;
     this.markCache={at:Date.now(),mids};return mids;
@@ -1843,7 +1870,7 @@ export class LiveCopyControllerStage7 {
         if(ledger.suspendedCoins[p.coin]||Object.values(ledger.intents).some(i=>i.coin===p.coin&&i.id!==p.intentId&&['PREPARED','SUBMITTING','UNKNOWN','PARTIAL'].includes(i.status)))throw Error('COIN_EXCHANGE_PENDING');
         // Same single fresh source snapshot as V1; no new polling loop.
         const requested=Date.now();
-        const source:any=await M_live_copy_execution_v2_3.makerInfo({type:'clearinghouseState',user:M_multi_coin_watch.MC_WALLET});
+        const source:any=await M_live_copy_execution_v2_3.makerInfo({type:'clearinghouseState',user:M_multi_coin_watch.MC_WALLET},this.env);
         const received=Date.now();const reported=Number(source?.time);
         if(!Array.isArray(source?.assetPositions)||received-requested>10_000||
           (Number.isFinite(reported)&&reported>0&&(reported<requested-10_000||reported>received+1_000)))throw Error('SOURCE_SNAPSHOT_INVALID_OR_STALE');
@@ -2013,7 +2040,7 @@ export class LiveCopyControllerStage7 {
       if(!/^0x[0-9a-f]{40}$/i.test(user)||user.toLowerCase()!==p.wallet)throw Error('MAKER_ACCOUNT_INVALID_OR_CHANGED');
       const ledger=await this.ledger(),intent=ledger.intents[p.intentId];
       if(!intent||!intent.makerTest||intent.clientOid!==p.cloid||intent.status!=='SUBMITTING')throw Error('MAKER_JOURNAL_INTENT_UNRESOLVED');
-      const lookup=()=>exec.makerInfo({type:'orderStatus',user,oid:p.cloid});
+      const lookup=()=>exec.makerInfo({type:'orderStatus',user,oid:p.cloid},this.env);
       let reply=await lookup();
       const validate=(r:any)=>{
         const o=r?.order?.order;
@@ -2052,7 +2079,7 @@ export class LiveCopyControllerStage7 {
       let actualFill=0,avg=0,feeUsd:number|undefined;
       if(expectedFill>1e-9){
         // Narrow, order-specific time range. No historical catch-up.
-        const fills=await exec.makerInfo({type:'userFillsByTime',user,startTime:Math.max(0,p.createdAt-2000),endTime:Date.now(),aggregateByTime:false});
+        const fills=await exec.makerInfo({type:'userFillsByTime',user,startTime:Math.max(0,p.createdAt-2000),endTime:Date.now(),aggregateByTime:false},this.env);
         if(!Array.isArray(fills)||fills.length>=2000)throw Error('MAKER_FILLS_INCOMPLETE');
         const matched=fills.filter((f:any)=>String(f.oid)===String(o.oid));
         const ids=matched.map((f:any)=>String(f.tid??''));
@@ -2132,7 +2159,7 @@ export class LiveCopyControllerStage7 {
       let shared:Promise<{account:Awaited<ReturnType<typeof readLiveAccount>>;openOrders:any[];at:number}>|undefined;
       const getShared=()=>shared ||= (async()=>{
         const account=await readLiveAccount(this.env,this.state.storage);
-        const response=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
+        const response=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
         if(!response.ok)throw Error('RECONCILE_HTTP_'+response.status);
         const openOrders=await response.json() as any[];
         if(!Array.isArray(openOrders)||openOrders.some(o=>typeof o?.coin!=='string'))throw Error('OPEN_ORDERS_INVALID_RESPONSE');
@@ -2152,7 +2179,7 @@ export class LiveCopyControllerStage7 {
     const user=this.env.HYPERLIQUID_MASTER_ACCOUNT?.trim()||'';
     if(!/^0x[0-9a-fA-F]{40}$/.test(user))return;
     const postInfo=async(body:any):Promise<any>=>{
-      const response=await guardedHLFetch('https://api.hyperliquid.xyz/info',{
+      const response=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{
         method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
       if(response.status===429){
         await this.state.storage.put(this.RECONCILE_BACKOFF_KEY,Date.now()+90000);
@@ -2510,7 +2537,7 @@ export class LiveCopyControllerStage7 {
       const asset=account.assetMeta.find(a=>a.coin===coin);
       if(!asset||!Number.isInteger(asset.szDecimals)||asset.szDecimals<0||asset.szDecimals>8)throw Error('MARKET_CLOSE_INVALID_PRECISION');
       const user=account.masterAccount;
-      const orderResponse=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
+      const orderResponse=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
       if(!orderResponse.ok)throw Error('MARKET_CLOSE_OPEN_ORDERS_HTTP_'+orderResponse.status);
       const orders=await orderResponse.json() as any[];
       if(!Array.isArray(orders)||orders.some(o=>typeof o?.coin!=='string'))throw Error('MARKET_CLOSE_INVALID_OPEN_ORDERS');
@@ -2722,7 +2749,7 @@ export class LiveCopyControllerStage7 {
     const complete=!!remote&&!this.apiMonitorSource?.error&&Math.abs(local.at-remote.at)<=15_000;
     const combined=complete?local.weight+remote.weight:null;
     if(combined!==null)this.apiMonitorSampledPeak=Math.max(this.apiMonitorSampledPeak,combined);
-    return {ok:true,limit:1200,at:local.at,controller:local,source:remote,source_error:this.apiMonitorSource?.error||null,combined_weight:combined,combined_sampled_peak:this.apiMonitorSampledPeak,scope:remote?.watcher_route==='PROXY'?'LOCAL_REST_ESTIMATE_ACROSS_ROUTES_NOT_IP_TOTAL':'LOCAL_REST_ESTIMATE_NOT_IP_TOTAL',rounding:'CEIL_ITEMS_CONSERVATIVE',window_alignment_ms:remote?Math.abs(local.at-remote.at):null};
+    return {ok:true,limit:1200,at:local.at,controller:local,source:remote,source_error:this.apiMonitorSource?.error||null,combined_weight:combined,combined_sampled_peak:this.apiMonitorSampledPeak,read_route:hlReadProxyRoute(this.env),scope:'LOCAL_REST_ESTIMATE_ACROSS_ROUTES_NOT_IP_TOTAL',rounding:'CEIL_ITEMS_CONSERVATIVE',window_alignment_ms:remote?Math.abs(local.at-remote.at):null};
   }
   private resetRunning=false;
   private mutationRunning=false;
@@ -2838,13 +2865,13 @@ export class LiveCopyControllerStage7 {
         if(pass===1&&unresolved.length)await new Promise<void>(resolve=>setTimeout(resolve,2000));
         const user=this.env.HYPERLIQUID_MASTER_ACCOUNT?.trim()||'';
         if(!/^0x[0-9a-fA-F]{40}$/.test(user))throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');
-        const stateResponse=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'clearinghouseState',user})});
+        const stateResponse=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'clearinghouseState',user})});
         if(!stateResponse.ok)throw Error('RESET_ACCOUNT_HTTP_'+stateResponse.status);
         const state:any=await stateResponse.json();
         if(!Array.isArray(state?.assetPositions)||state.assetPositions.some((e:any)=>e?.position?.szi===null||e?.position?.szi===undefined||!Number.isFinite(Number(e.position.szi))))throw Error('RESET_ACCOUNT_RESPONSE_INVALID');
         const positions=state.assetPositions.filter((e:any)=>Number(e.position.szi)!==0);
         if(positions.length)return json({ok:false,error:'RESET_EXCHANGE_POSITIONS_PRESENT',count:positions.length},409);
-        const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
+        const r=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
         if(!r.ok)throw Error('RESET_OPEN_ORDERS_HTTP_'+r.status);
         const orders=await r.json();if(!Array.isArray(orders))throw Error('RESET_OPEN_ORDERS_INVALID');
         if(orders.length)return json({ok:false,error:'RESET_EXCHANGE_ORDERS_PRESENT',count:orders.length},409);
@@ -2976,7 +3003,7 @@ export class LiveCopyControllerStage7 {
               !Object.values(ledger.intents).some(i=>i.coin===r.coin&&unresolvedStatuses.has(i.status));
           });
           if(candidateRows.length===blockers.length && candidateRows.length>0){
-            const response=await guardedHLFetch('https://api.hyperliquid.xyz/info',{
+            const response=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{
               method:'POST',headers:{'content-type':'application/json'},
               body:JSON.stringify({type:'frontendOpenOrders',user:account.masterAccount})});
             if(!response.ok)throw Error('MANUAL_CLOSE_OPEN_ORDERS_HTTP_'+response.status);
@@ -3047,7 +3074,7 @@ export class LiveCopyControllerStage7 {
                 detail:'Recent or undated exchange intents require reconciliation before a fresh start.',
                 unresolved_count:uncertain.length,quiet_period_ms:quietMs},409);
             const orders=async(user:string)=>{
-              const response=await guardedHLFetch('https://api.hyperliquid.xyz/info',{
+              const response=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{
                 method:'POST',headers:{'content-type':'application/json'},
                 body:JSON.stringify({type:'frontendOpenOrders',user})});
               if(!response.ok)throw Error('FRESH_START_OPEN_ORDERS_HTTP_'+response.status);
@@ -3172,7 +3199,7 @@ export class LiveCopyControllerStage7 {
       const metaRetry=await this.state.storage.get<number>(META_RETRY_KEY)||0;
       if(now<metaRetry)return json({ok:true,deferred:true,reason:'METADATA_BACKOFF',retry_after:metaRetry,processed:0,ignored:0,cursor});
       let universe:Array<{name:string;szDecimals:number;maxLeverage?:number}>;
-      try{universe=(await sharedMeta(this.state.storage)).universe;}
+      try{universe=(await sharedMeta(this.state.storage,'TRADING',this.env)).universe;}
       catch(error){
         const detail=String(error);
         const retry=/HTTP_429/.test(detail)?await this.deferRateLimit('META',detail):Date.now()+90_000;
@@ -3363,7 +3390,7 @@ export class LiveCopyControllerStage7 {
       // Fetch fresh mark prices from exchange; entry price is NOT a current reference.
       exchange.positions=async()=>{
         const a=await readLiveAccount(this.env,this.state.storage);
-        const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
+        const r=await this.guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
         if(!r.ok)throw Error('MID_PRICES_UNAVAILABLE');
         const mids=await r.json() as Record<string,string>;
         return a.positions.map((p:any)=>{
@@ -3484,7 +3511,7 @@ export class LiveCopyControllerStage7 {
         // No open exchange position: a fresh ADD may act as a new entry.
         // Base entry is $2 margin multiplied by this coin's selected leverage.
         let entryLeverage;
-        try{entryLeverage=await resolveCoinLeverage(coin,this.state.storage);}
+        try{entryLeverage=await resolveCoinLeverage(coin,this.state.storage,this.env);}
         catch(e){return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:String(e)},503);}
         old.scale=liveCopyInitialEntryQty(price,sz_decimals,entryLeverage.selectedLeverage)
           /Math.abs(whale_target_qty||whale_before_qty);
@@ -3542,7 +3569,7 @@ export class LiveCopyControllerStage7 {
     let initialQty=0;
     if(freshEntry){
       let entryLeverage;
-      try{entryLeverage=await resolveCoinLeverage(coin,this.state.storage);}
+      try{entryLeverage=await resolveCoinLeverage(coin,this.state.storage,this.env);}
       catch(e){return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:String(e)},503);}
       try{initialQty=liveCopyInitialEntryQty(price,sz_decimals,entryLeverage.selectedLeverage);}
       catch(e){return json({ok:false,error:'INVALID_SCALE',detail:String(e)},409);}
@@ -3838,7 +3865,7 @@ export interface LiveDashboardEnv {
 }
 const PAGE = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hyperliquid LIVE COPY · Stage 18 · Full Reset</title><style>
 :root{color-scheme:dark}body{font:14px system-ui;background:#0e1624;color:#e6edf7;max-width:1250px;margin:auto;padding:18px}section{background:#172539;border:1px solid #31445d;border-radius:13px;padding:16px;margin:14px 0}h1{font-size:24px}small,.muted{color:#a8b7cb}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.card{padding:14px;background:#21334b;border-radius:10px}.card b{font-size:23px;display:block;margin-top:7px}button,input{border-radius:9px;padding:11px;border:1px solid #4a5f7a;color:white;background:#254b80}button{cursor:pointer}button:disabled{opacity:.4;cursor:not-allowed}.danger{background:#842e3c}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}table{width:100%;border-collapse:collapse}td,th{padding:10px;text-align:left;border-bottom:1px solid #34465e}th{color:#a8b7cb}#message{white-space:pre-wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}</style></head><body>
-<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · V3.3 · WATCHER PROXY TEST</small></h1><p class="muted">Stage 18 · Реална сесия · Cross до 10x · $2 целеви маржин (динамично намаляване) · $10.40 минимум · $60 максимум на монета. REVERSAL затваря старата позиция с MARKET CLOSE и изчаква потвърдено нулево количество преди ново натрупване. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции и ордери. Стари непотвърдени записи (над 5 минути) се изчистват само след изрично потвърждение и две актуални проверки на борсата.</p>
+<h1>HYPERLIQUID · LIVE COPY <small>V2.3 · STAGE 18 · V3.4 · FULL READ PROXY</small></h1><p class="muted">Stage 18 · Реална сесия · Cross до 10x · $2 целеви маржин (динамично намаляване) · $10.40 минимум · $60 максимум на монета. REVERSAL затваря старата позиция с MARKET CLOSE и изчаква потвърдено нулево количество преди ново натрупване. START активира D1 синхронизация през 5 сек (с изчакване при API лимит). LIVE изисква server-side разрешения и изрично потвърждение. STOP спира копирането, без да затваря позиции. FULL RESET изтрива LIVE COPY и MultiCoin историята от D1 и Durable Objects само при спрени модули, без отворени позиции и ордери. Стари непотвърдени записи (над 5 минути) се изчистват само след изрично потвърждение и две актуални проверки на борсата.</p>
 <section><div class="bar"><input id="token" type="password" autocomplete="off" placeholder="LIVE_COPY_ADMIN_TOKEN"><button id="connect">🔗 СВЪРЖИ</button><button id="logout">ИЗХОД</button> <small>Входът се запазва за 30 дни на това устройство.</small><button id="refresh">↻ REFRESH</button><button id="sync">↻ SYNC NEW FILLS</button><button id="start">▶ START · AUTO SYNC</button><button id="stop">■ STOP</button><button id="full-reset" class="danger" disabled>FULL RESET</button><button id="all" class="danger" disabled title="Изисква STOP и разрешение за реално затваряне">CLOSE ALL · НЕАКТИВНО</button></div><p id="connection" role="status" class="muted">Връзка: НЕСВЪРЗАН</p><p class="muted">Екранът се обновява автоматично през 5 сек, когато е отворен.</p><p id="message" role="status">Въведи администраторския токен и натисни СВЪРЖИ.</p></section>
 <section><h2>LIVE COPY · OVERVIEW <small>Реален USDC акаунт · капитал $100</small></h2>
 <div class="cards">
@@ -3964,15 +3991,15 @@ let apiMonitorBusy=false,apiMonitorLast=0;
 async function refreshApiMonitor(){
  if(apiMonitorBusy||Date.now()-apiMonitorLast<10000)return;apiMonitorBusy=true;apiMonitorLast=Date.now();
  try{const a=await call('api-monitor'),l=a.controller,w=a.source,complete=a.combined_weight!==null&&a.combined_weight!==undefined;
-  const split=w?.watcher_route==='PROXY';const all=[...(l?.endpoints||[]),...(complete?(w?.endpoints||[]):[])];const weight=mods=>all.filter(x=>mods.includes(x.module)).reduce((n,x)=>n+x.weight,0);
+  const split=w?.watcher_route==='PROXY'||a.read_route==='PROXY';const all=[...(l?.endpoints||[]),...(complete?(w?.endpoints||[]):[])];const weight=mods=>all.filter(x=>mods.includes(x.module)).reduce((n,x)=>n+x.weight,0);const routeWeight=route=>all.filter(x=>(x.route||'DIRECT')===route).reduce((n,x)=>n+x.weight,0);
   const num=x=>Number.isFinite(x)?String(x):'—';const sum=k=>complete?Number(l?.[k]||0)+Number(w?.[k]||0):null;
   $('api-weight').textContent=complete?(split?num(a.combined_weight)+' · 2 routes':num(a.combined_weight)+' / 1200'):'— (controller '+num(l?.weight)+')';$('api-pct').textContent=complete&&!split?(a.combined_weight/12).toFixed(1)+'%':'—';$('api-peak').textContent=complete?num(a.combined_sampled_peak):'—';
   $('api-watch').textContent=complete?num(weight(['WATCHER'])):'—';$('api-trade').textContent=num(weight(['TRADING','LEGACY']));$('api-dash').textContent=complete?num(weight(['DASHBOARD','TARGET_DASHBOARD'])):'—';
   $('api-requests').textContent=num(sum('requests'));$('api-429').textContent=num(sum('http429'));$('api-429-all').textContent=num(sum('http429_since_start'));
   const ts=x=>x?new Date(x).toLocaleString('bg-BG',{timeZone:'Europe/Sofia'}):'—';
-  $('api-note').textContent=(complete?'Локална оценка · снимка '+ts(a.at)+' · разлика на прозорците '+(a.window_alignment_ms/1000).toFixed(1)+'s':'SOURCE MONITOR недостъпен/остарял · '+(a.source_error||'изчакване'))+' · WATCHER route '+(w?.watcher_route||'—')+(split?' · VPS local weight '+num(weight(['WATCHER']))+' / 1200 · DIRECT local weight '+num(weight(['TRADING','LEGACY','DASHBOARD','TARGET_DASHBOARD']))+' / 1200 (не общ IP лимит)':'')+' · Controller peak '+num(l?.peak_weight)+' · Source peak '+num(w?.peak_weight)+' · неизмерени response sizes '+num(sum('unknown_items'))+' · Controller от '+ts(l?.since)+' · Source от '+ts(w?.since);
-  $('api-last429').textContent=[l,w].filter(x=>x?.last429).map(x=>{const e=x.last429;return 'Последен 429: '+ts(e.at)+' · '+e.module+' / '+e.endpoint+' · local weight при отказ '+e.local_weight;}).join(' | ')||'Няма наблюдаван HTTP 429 от зареждането.';
-  $('api-endpoints').innerHTML=all.sort((x,y)=>y.weight-x.weight).map(x=>'<tr><td>'+esc(x.module)+'</td><td>'+esc(x.endpoint)+'</td><td>'+esc(x.requests)+'</td><td>'+esc(x.weight)+'</td><td>'+esc(x.items)+'</td><td>'+esc(x.http429)+'</td><td>'+esc(x.http_errors)+' / '+esc(x.network_errors)+'</td></tr>').join('')||'<tr><td colspan="7">Няма REST заявки в прозореца</td></tr>';
+  $('api-note').textContent=(complete?'Локална оценка · снимка '+ts(a.at)+' · разлика на прозорците '+(a.window_alignment_ms/1000).toFixed(1)+'s':'SOURCE MONITOR недостъпен/остарял · '+(a.source_error||'изчакване'))+' · WATCHER route '+(w?.watcher_route||'—')+' · READ route '+(a.read_route||'—')+(split?' · VPS local weight '+num(routeWeight('PROXY'))+' / 1200 · DIRECT local weight '+num(routeWeight('DIRECT'))+' / 1200 (не общ IP лимит)':'')+' · Controller peak '+num(l?.peak_weight)+' · Source peak '+num(w?.peak_weight)+' · неизмерени response sizes '+num(sum('unknown_items'))+' · Controller от '+ts(l?.since)+' · Source от '+ts(w?.since);
+  $('api-last429').textContent=[l,w].filter(x=>x?.last429).map(x=>{const e=x.last429;return 'Последен 429: '+ts(e.at)+' · '+e.module+' / '+e.endpoint+' / '+(e.route||'—')+' / '+(e.origin||'—')+' · local weight при отказ '+e.local_weight;}).join(' | ')||'Няма наблюдаван HTTP 429 от зареждането.';
+  $('api-endpoints').innerHTML=all.sort((x,y)=>y.weight-x.weight).map(x=>'<tr><td>'+esc(x.module+' / '+(x.route||'DIRECT'))+'</td><td>'+esc(x.endpoint)+'</td><td>'+esc(x.requests)+'</td><td>'+esc(x.weight)+'</td><td>'+esc(x.items)+'</td><td>'+esc(x.http429)+'</td><td>'+esc(x.http_errors)+' / '+esc(x.network_errors)+'</td></tr>').join('')||'<tr><td colspan="7">Няма REST заявки в прозореца</td></tr>';
  }catch(e){$('api-note').textContent='API MONITOR: '+String(e);for(const id of ['api-weight','api-pct','api-peak','api-watch','api-trade','api-dash','api-requests','api-429','api-429-all'])$(id).textContent='—';}finally{apiMonitorBusy=false;}
 }
 let refreshBusy=false,resetUiBusy=false,loggedIn=false;
@@ -4088,22 +4115,14 @@ function newPreLive():PreLiveState{return{cash:INITIAL,positions:{},ignored:{},g
 type SourceResumeCheckpoint={at:number;from:number;id:string;targets:Record<string,number>;discarded_virtual_coins:string[]};
 type Session={fastResumeFloor?:number;fastResumeCount?:number;fastResumeLast?:SourceResumeCheckpoint;fastResumePending?:SourceResumeCheckpoint;fillRateFailures?:number;fillLastEndpoint?:string;fillAuxError?:string|null;fillLastMidsPoll?:number;fillScanNextMs?:number;fillScanWindowMs?:number;fillRetryAfter?:number;lastFillPoll?:number;preLive?:PreLiveState;preLive2?:PreLiveState;szDecimals?:Record<string,number>;id:string;active:boolean;started:number;cursor:number;cash:number;initial:number;positions:Record<string,Position>;baseline:Record<string,number>;ignored:Record<string,boolean>;lastPrice:Record<string,number>;fills:number;skipped:number;turnover:number;fees:number;gross:number;closed:number;wins:number;losses:number;errors:string[];lastPoll:number;lastError:string|null;orders?:Record<string,WatchOrder>;ordersLastPoll?:number;ordersLastError?:string|null;orderChanges?:number;accuracyEligible?:number;accuracyMatched?:number;accuracyGaps?:number;makerFills?:number;takerFills?:number;unknownFills?:number;mirrorOrders?:Record<string,MirrorOrder>;mirrorMatches?:number;mirrorUnmatched?:number;mirrorFills?:MirrorFill[];mirrorScale?:Record<string,number>;mirrorPositions?:Record<string,MirrorPosition>;mirrorRealized?:number;mirrorFees?:number;gapPending?:Record<string,{tradeId:string;fillId:string;at:number;coin:string;price:number;position:Position;record:any}>;};
 function fresh():Session{return{id:'MC-'+Date.now(),active:false,started:Date.now(),cursor:Date.now(),cash:INITIAL,initial:INITIAL,positions:{},baseline:{},ignored:{},lastPrice:{},fills:0,skipped:0,turnover:0,fees:0,gross:0,closed:0,wins:0,losses:0,errors:[],lastPoll:0,lastError:null,orders:{},ordersLastPoll:0,ordersLastError:null,orderChanges:0,accuracyEligible:0,accuracyMatched:0,accuracyGaps:0,makerFills:0,takerFills:0,unknownFills:0,mirrorOrders:{},mirrorMatches:0,mirrorUnmatched:0,mirrorFills:[],mirrorScale:{},mirrorPositions:{},mirrorRealized:0,mirrorFees:0,preLive:newPreLive(),preLive2:newPreLive(),szDecimals:{}};}
-type WatchProxyEnv={HL_WATCH_PROXY_MODE?:string;HL_WATCH_PROXY_URL?:string;HL_WATCH_PROXY_TOKEN?:string};
+type WatchProxyEnv=HLReadProxyEnv;
 export function watchProxyRoute(env:WatchProxyEnv={}){
   const mode=String(env.HL_WATCH_PROXY_MODE||'DIRECT').trim().toUpperCase();
   return mode==='DIRECT'||mode==='PROXY'?mode:'INVALID';
 }
 async function info(body:any,module:HLApiModule='WATCHER',env:WatchProxyEnv={}){
-  let url=INFO;const headers:Record<string,string>={'content-type':'application/json'};
-  const mode=module==='WATCHER'?watchProxyRoute(env):'DIRECT';
-  if(mode==='INVALID')throw Error('WATCH_PROXY_INVALID_MODE');
-  if(mode==='PROXY'){
-    const token=env.HL_WATCH_PROXY_TOKEN||'';let target:URL;
-    try{target=new URL(env.HL_WATCH_PROXY_URL||'');}catch{throw Error('WATCH_PROXY_INVALID_URL');}
-    if(target.protocol!=='https:'||target.username||target.password||target.search||target.hash||target.pathname!=='/info'||target.port||target.hostname==='api.hyperliquid.xyz'||token.length<32||/\s/.test(token))throw Error('WATCH_PROXY_INVALID_CONFIG');
-    url=target.toString();headers.authorization='Bearer '+token;
-  }
-  const r=await hlMeasuredFetch(hlSourceMeter,module,url,{method:'POST',headers,body:JSON.stringify(body),...(mode==='PROXY'?{redirect:'manual' as const,signal:AbortSignal.timeout(15000)}:{})});
+  const mode=module==='WATCHER'?watchProxyRoute(env):hlReadProxyRoute(env);
+  const r=await hlRoutedReadFetch(hlSourceMeter,module,INFO,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)},env,mode);
   // Proxy/tunnel failures must not be interpreted as exchange data. Never retry directly.
   if(mode==='PROXY'&&r.headers.get('x-hl-proxy-origin')!=='hyperliquid'){
     if(r.status===429){const e:any=Error('HL_HTTP_429_PROXY_OR_TUNNEL');const h=r.headers.get('Retry-After');if(h){const n=Number(h);e.retryMs=Number.isFinite(n)?Math.max(0,n*1000):Math.max(0,Date.parse(h)-Date.now());}throw e;}
@@ -5772,7 +5791,7 @@ export class TraderWatch {
   }
 
   private async info(body: unknown): Promise<any> {
-    const r = await hlMeasuredFetch(hlSourceMeter,'WATCHER',INFO_URL, {
+    const r = await hlMeasuredFetch(hlSourceMeter,'LEGACY',INFO_URL, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
