@@ -1,3 +1,4 @@
+// STAGE18 SOURCE RESUME: bounded fill windows, source alarm recovery, idle health diagnostics.
 // STAGE18 RATE SAFE: unified metadata cache, durable rate backoff, coin-local metadata rejection.
 // STAGE18 LOW-LOAD OVERVIEW: durable incremental history, shared rate-limit awareness, stale snapshots.
 // STAGE18 EQUITY OVERVIEW: fixed initial capital, display-only unified USDC balance; lifetime window removed.
@@ -1938,6 +1939,32 @@ export class LiveCopyControllerStage7 {
   }
 
   // Alarms are serialized by the Durable Object. Never overwrite fresh state from /sync.
+  private async checkIdleSource(cursor:{session:string;rowid:number}){
+    const key='live_copy_v23_source_health';
+    const previous=await this.state.storage.get<any>(key);
+    if(previous&&Date.now()-previous.checked_at<60_000)return previous;
+    const health:any={checked_at:Date.now(),cursor:{...cursor},status:'UNKNOWN'};
+    try{
+      const head=await this.env.DB!.prepare('SELECT session_id AS session,rowid,at FROM mc_watch_events ORDER BY rowid DESC LIMIT 1').bind().first<{session:string;rowid:number;at:number}>();
+      health.d1_head=head;health.rowid_lag=head?head.rowid-cursor.rowid:null;
+      const source=(this.env as any).TRADER_WATCH;
+      if(source){
+        const stub=source.getByName?source.getByName('btc-trader-watch-v1'):source.get(source.idFromName('btc-trader-watch-v1'));
+        const r=await stub.fetch(new Request('https://trader-watch/multi/source-health-v1',{headers:{authorization:`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`}}));
+        if(r.ok)health.watcher=await r.json();else health.watcher_error='HTTP_'+r.status;
+      }else health.watcher_error='TRADER_WATCH_BINDING_MISSING';
+      const w=health.watcher;
+      health.status=(!head&&cursor.rowid>0)|| (head&&head.rowid<cursor.rowid)?'D1_CURSOR_AHEAD':
+        w?.session_id&&cursor.session&&w.session_id!==cursor.session?'WATCHER_SESSION_CHANGED':
+        w?.active===false?'WATCHER_STOPPED':w?.alarm_rearmed?'WATCHER_ALARM_REARMED':
+        w?.last_error?'WATCHER_POLL_ERROR':w?.active&&(!w.last_poll||Date.now()-w.last_poll>90_000)?'WATCHER_POLL_STALE':
+        w?.scan_lag_ms>120_000?'WATCHER_CATCHING_UP':health.watcher_error?'WATCHER_HEALTH_UNAVAILABLE':
+        head&&Date.now()-Number(head.at)*(Number(head.at)<1e11?1000:1)>120_000?'SOURCE_NO_RECENT_ROWS':'IDLE_NO_NEW_ROWS';
+    }catch(e){health.status='SOURCE_HEALTH_CHECK_FAILED';health.error=String(e).slice(0,200);}
+    await this.state.storage.put(key,health);
+    const latest=await this.load();this.audit(latest,'SOURCE_HEALTH',undefined,JSON.stringify(health).slice(0,900));await this.save(latest);
+    return health;
+  }
   private resetRunning=false;
   private mutationRunning=false;
   private activeOperations=0;
@@ -1968,7 +1995,7 @@ export class LiveCopyControllerStage7 {
       }
       const latest=await this.load();
       this.audit(latest,result.deferred?'AUTO_SYNC_DEFERRED':'AUTO_SYNC_OK',undefined,
-        result.deferred?`${result.reason||'RATE_LIMIT'} retry_after=${result.retry_after}`:`processed=${result.processed||0} ignored=${result.ignored||0}`);
+        result.deferred?`${result.reason||'RATE_LIMIT'} retry_after=${result.retry_after}`:`processed=${result.processed||0} ignored=${result.ignored||0}${result.source_health?' source='+result.source_health.status:''}`);
       await this.save(latest);
     }catch(error){
       const latest=await this.load();this.audit(latest,'AUTO_SYNC_EXCEPTION',undefined,String(error).slice(0,240));
@@ -2140,7 +2167,7 @@ export class LiveCopyControllerStage7 {
       }catch(e){await this.overviewNote429(e);return fallback(String(e));}
       finally{this.overviewInFlight=false;}
     }
-    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_RATE_SAFE_METADATA',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_SOURCE_RESUME',source_health:await this.state.storage.get('live_copy_v23_source_health')||null,d1_cursor:await this.state.storage.get('live_copy_v23_d1_cursor')||null,market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -2353,7 +2380,7 @@ export class LiveCopyControllerStage7 {
       const rows=await this.env.DB.prepare('SELECT rowid,session_id,fill_id,at,coin,action,payload FROM mc_watch_events WHERE rowid>? ORDER BY rowid ASC LIMIT 100').bind(cursor.rowid).all<{rowid:number;session_id:string;fill_id:string;at:number;coin:string;action:string;payload:string}>();
       // Fetch metadata ONLY when source fills are waiting. A dashboard REFRESH
       // is read-only and must never trigger a /meta request or stop LIVE.
-      if(!(rows.results||[]).length){await this.processMarketCloseTasks(undefined,true);return json({ok:true,trading_enabled:this.liveAuthorized(await this.load()),processed:0,ignored:0,cursor,has_more:false});}
+      if(!(rows.results||[]).length){await this.processMarketCloseTasks(undefined,true);const sourceHealth=await this.checkIdleSource(cursor);return json({ok:true,trading_enabled:this.liveAuthorized(await this.load()),processed:0,ignored:0,cursor,has_more:false,source_health:sourceHealth});}
       const META_RETRY_KEY='live_copy_v23_stage15_meta_retry_after';
       const now=Date.now();
       const metaRetry=await this.state.storage.get<number>(META_RETRY_KEY)||0;
@@ -3136,7 +3163,7 @@ type PreLiveState={cash:number;positions:Record<string,PreLivePosition>;ignored:
 function newPreLive():PreLiveState{return{cash:INITIAL,positions:{},ignored:{},gross:0,fees:0,turnover:0,executed:0,deferredAdds:0,deferredReductions:0,blockedMargin:0,closed:0,wins:0,losses:0,delayMsTotal:0,delaySamples:0,events:0};}
 // Quantity precision is sourced from Hyperliquid metadata when available.
 // Missing precision blocks shadow execution rather than pretending an order is valid.
-type Session={preLive?:PreLiveState;preLive2?:PreLiveState;szDecimals?:Record<string,number>;id:string;active:boolean;started:number;cursor:number;cash:number;initial:number;positions:Record<string,Position>;baseline:Record<string,number>;ignored:Record<string,boolean>;lastPrice:Record<string,number>;fills:number;skipped:number;turnover:number;fees:number;gross:number;closed:number;wins:number;losses:number;errors:string[];lastPoll:number;lastError:string|null;orders?:Record<string,WatchOrder>;ordersLastPoll?:number;ordersLastError?:string|null;orderChanges?:number;accuracyEligible?:number;accuracyMatched?:number;accuracyGaps?:number;makerFills?:number;takerFills?:number;unknownFills?:number;mirrorOrders?:Record<string,MirrorOrder>;mirrorMatches?:number;mirrorUnmatched?:number;mirrorFills?:MirrorFill[];mirrorScale?:Record<string,number>;mirrorPositions?:Record<string,MirrorPosition>;mirrorRealized?:number;mirrorFees?:number;gapPending?:Record<string,{tradeId:string;fillId:string;at:number;coin:string;price:number;position:Position;record:any}>;};
+type Session={fillScanNextMs?:number;fillScanWindowMs?:number;fillRetryAfter?:number;lastFillPoll?:number;preLive?:PreLiveState;preLive2?:PreLiveState;szDecimals?:Record<string,number>;id:string;active:boolean;started:number;cursor:number;cash:number;initial:number;positions:Record<string,Position>;baseline:Record<string,number>;ignored:Record<string,boolean>;lastPrice:Record<string,number>;fills:number;skipped:number;turnover:number;fees:number;gross:number;closed:number;wins:number;losses:number;errors:string[];lastPoll:number;lastError:string|null;orders?:Record<string,WatchOrder>;ordersLastPoll?:number;ordersLastError?:string|null;orderChanges?:number;accuracyEligible?:number;accuracyMatched?:number;accuracyGaps?:number;makerFills?:number;takerFills?:number;unknownFills?:number;mirrorOrders?:Record<string,MirrorOrder>;mirrorMatches?:number;mirrorUnmatched?:number;mirrorFills?:MirrorFill[];mirrorScale?:Record<string,number>;mirrorPositions?:Record<string,MirrorPosition>;mirrorRealized?:number;mirrorFees?:number;gapPending?:Record<string,{tradeId:string;fillId:string;at:number;coin:string;price:number;position:Position;record:any}>;};
 function fresh():Session{return{id:'MC-'+Date.now(),active:false,started:Date.now(),cursor:Date.now(),cash:INITIAL,initial:INITIAL,positions:{},baseline:{},ignored:{},lastPrice:{},fills:0,skipped:0,turnover:0,fees:0,gross:0,closed:0,wins:0,losses:0,errors:[],lastPoll:0,lastError:null,orders:{},ordersLastPoll:0,ordersLastError:null,orderChanges:0,accuracyEligible:0,accuracyMatched:0,accuracyGaps:0,makerFills:0,takerFills:0,unknownFills:0,mirrorOrders:{},mirrorMatches:0,mirrorUnmatched:0,mirrorFills:[],mirrorScale:{},mirrorPositions:{},mirrorRealized:0,mirrorFees:0,preLive:newPreLive(),preLive2:newPreLive(),szDecimals:{}};}
 async function info(body:any){const r=await fetch(INFO,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});if(!r.ok)throw Error('HL_HTTP_'+r.status);return r.json() as Promise<any>;}
 const inFlightPolls=new WeakMap<object,Promise<void>>();
@@ -3228,7 +3255,7 @@ export class MultiCoinEngine {
     // First start, or resumption: snapshot existing target positions to prevent copying inherited exposure.
     const state:any=await info({type:'clearinghouseState',user:MC_WALLET});
     const existing:Record<string,number>={};for(const x of state.assetPositions||[]){const p=x.position||{};existing[p.coin]=asNum(p.szi);}
-    if(s.fills===0&&Object.keys(s.positions).length===0){s.baseline=existing;s.ignored=Object.fromEntries(Object.entries(existing).filter(([,q])=>sign(q)!==0).map(([c])=>[c,true]));s.started=Date.now();s.cursor=s.started;}
+    if(s.fills===0&&Object.keys(s.positions).length===0){s.baseline=existing;s.ignored=Object.fromEntries(Object.entries(existing).filter(([,q])=>sign(q)!==0).map(([c])=>[c,true]));s.started=Date.now();s.cursor=s.started;s.fillScanNextMs=s.started;s.fillScanWindowMs=undefined;s.fillRetryAfter=undefined;}
     s.active=true;s.lastError=null;await this.put(s);return this.status();
   }
   async stop(){const s=await this.get();if(!s)return{ok:true,active:false};s.active=false;await this.put(s);return this.status();}
@@ -3518,7 +3545,8 @@ export class MultiCoinEngine {
     const run=this.pollCore();inFlightPolls.set(this.storage,run);
     try{await run;}finally{if(inFlightPolls.get(this.storage)===run)inFlightPolls.delete(this.storage);}
   }
-  private async pollCore(){const s=await this.get();if(!s?.active)return;await this.tables();try{
+  private async pollCore(){const s=await this.get();if(!s?.active)return;if(Date.now()<(s.fillRetryAfter||0))return;try{
+      await this.tables();
       await this.flushGapPending(s);
       await this.reconcileLegacyGap(s);
       if(!Object.keys(s.szDecimals||{}).length){
@@ -3526,15 +3554,28 @@ export class MultiCoinEngine {
         s.szDecimals=Object.fromEntries((meta.universe||[]).filter((x:any)=>Number.isInteger(x.szDecimals)).map((x:any)=>[x.name,x.szDecimals]));
       }
       // Observe orders first so fills in the same polling cycle can match by oid.
-      try{await this.watchOrders(s);}catch(e){s.errors.push(new Date().toISOString()+' ORDERS '+String(e));s.errors=s.errors.slice(-30);}
+      try{if(Date.now()-(s.ordersLastPoll||0)>=30_000)await this.watchOrders(s);}catch(e){if(/HL_HTTP_429/.test(String(e)))throw e;s.errors.push(new Date().toISOString()+' ORDERS '+String(e));s.errors=s.errors.slice(-30);}
       // V1.3.6: fetch a deeper bounded history so rapid partial fills missed by
       // earlier polls can be reconstructed before advancing the virtual ledger.
       // Existing SKIPPED records remain immutable audit records: do not silently
       // replay them or invent historical P/L.
-      const from=Math.max(s.started,s.cursor-30*60*1000);
-      const fills:any=await info({type:'userFillsByTime',user:MC_WALLET,startTime:from,aggregateByTime:false});
+      // Only move the scan watermark after a complete time window has been processed.
+      // A dense window is reduced on the next alarm; never repeatedly request a capped history page.
+      const scanNow=Date.now();
+      const next=Math.max(s.started,s.fillScanNextMs??(s.cursor-30*60*1000));
+      const windowMs=Math.max(1,Math.min(5*60_000,s.fillScanWindowMs||5*60_000));
+      const overlap=next>=scanNow-60_000?Math.min(30_000,Math.floor(windowMs/4)):0;
+      const from=Math.max(s.started,Math.min(next,scanNow)-overlap);
+      const end=Math.min(scanNow,Math.max(next,from+windowMs-1));
+      const fills:any=await info({type:'userFillsByTime',user:MC_WALLET,startTime:from,endTime:end,aggregateByTime:false});
       if(!Array.isArray(fills))throw Error('UNEXPECTED_FILLS_RESPONSE');
-      if(fills.length>=1900)throw Error('FILL_PAGE_NEAR_LIMIT_MANUAL_AUDIT_REQUIRED');
+      if(fills.length>=1900){
+        s.fillScanNextMs=next;
+        s.fillScanWindowMs=Math.max(1,Math.floor(windowMs/2));
+        if(windowMs===1)s.fillRetryAfter=Date.now()+60_000;
+        throw Error(windowMs===1?'SOURCE_FILL_WINDOW_SATURATED_AT_1MS':'SOURCE_FILL_WINDOW_SPLIT_RETRY');
+      }
+      if(fills.some((f:any)=>!Number.isFinite(Number(f.time))||Number(f.time)<from||Number(f.time)>end))throw Error('SOURCE_FILL_OUTSIDE_REQUESTED_WINDOW');
       fills.sort((a:any,b:any)=>asNum(a.time)-asNum(b.time)||String(a.tid).localeCompare(String(b.tid)));
       const seen=new Set<string>();
       const freshFills:any[]=[];
@@ -3594,11 +3635,14 @@ export class MultiCoinEngine {
         s.cursor=Math.max(s.cursor,asNum(f.time));
         await this.put(s); // Per-fill checkpoint prevents D1 getting ahead of DO.
       }
+      s.fillScanNextMs=Math.max(next,end+1);s.lastFillPoll=Date.now();s.fillRetryAfter=0;
+      s.fillScanWindowMs=fills.length<500?Math.min(5*60_000,windowMs*2):windowMs;
+      await this.put(s); // Keep successful fill progress even if a later price request fails.
       const mids:any=await info({type:'allMids'});for(const [c,v] of Object.entries(mids||{}))s.lastPrice[c]=asNum(v);
       for(const p of Object.values(s.positions))p.last=s.lastPrice[p.coin]||p.last;
       // Open orders were observed before processing fills.
       s.lastPoll=Date.now();s.lastError=null;
-    }catch(e){s.lastError=String(e);s.errors.push(new Date().toISOString()+' '+String(e));s.errors=s.errors.slice(-30);}
+    }catch(e){s.lastError=String(e);if(/HL_HTTP_429/.test(s.lastError))s.fillRetryAfter=Date.now()+60_000;s.errors.push(new Date().toISOString()+' '+String(e));s.errors=s.errors.slice(-30);}
     await this.put(s);
   }
   async status(){const s=await this.get();if(s){await this.tables();await this.flushGapPending(s);await this.reconcileLegacyGap(s);}if(!s)return{ok:true,configured:true,active:false,needs_start:true,wallet:MC_WALLET};
@@ -5117,7 +5161,11 @@ export class TraderWatch {
   private async alarmCore(): Promise<void> {
     const multi = new MultiCoinEngine(this.ctx.storage,this.env.DB);
     const mc = await multi.get();
-    if(mc?.active){await multi.poll();await this.ctx.storage.setAlarm(Date.now()+10000);return;}
+    if(mc?.active){
+      try{await multi.poll();}
+      finally{const current=await multi.get();if(current?.active&&!await this.ctx.storage.get('multiCoinResetIncomplete'))await this.ctx.storage.setAlarm(Math.max(Date.now()+10000,current.fillRetryAfter||0));}
+      return;
+    }
     if(mc && !mc.active) return;
     if (!this.s.active || this.resetBusy) return;
     try {
@@ -5380,6 +5428,19 @@ export class TraderWatch {
   private async fetchCore(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if(path==='/multi/source-health-v1'){
+      if(request.method!=='GET'||!this.env.LIVE_COPY_ADMIN_TOKEN||request.headers.get('authorization')!==`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`)return response({ok:false,error:'UNAUTHORIZED'},401);
+      const multi=new MultiCoinEngine(this.ctx.storage,this.env.DB);const mc=await multi.get();
+      const storage=this.ctx.storage as any;let alarm:number|null=null;let rearmed=false;
+      if(typeof storage.getAlarm==='function'){
+        alarm=await storage.getAlarm();
+        // Do not change STOP to START. Only restore scheduling for an already active watcher.
+        if(mc?.active&&alarm==null&&this.multiOperations<=1&&!this.multiResetRunning){
+          alarm=Math.max(Date.now()+1000,mc.fillRetryAfter||0);await storage.setAlarm(alarm);rearmed=true;
+        }
+      }
+      return response({ok:true,active:!!mc?.active,session_id:mc?.id||null,last_poll:mc?.lastPoll||null,last_fill_poll:mc?.lastFillPoll||null,last_error:mc?.lastError||null,source_cursor_ms:mc?.cursor||null,scan_next_ms:mc?.fillScanNextMs||null,scan_lag_ms:mc?.fillScanNextMs?Math.max(0,Date.now()-mc.fillScanNextMs):null,scan_window_ms:mc?.fillScanWindowMs||null,retry_after:mc?.fillRetryAfter||null,alarm_at:alarm,alarm_rearmed:rearmed});
+    }
     if(path.startsWith("/multi/")) {
       const multi=new MultiCoinEngine(this.ctx.storage,this.env.DB);
       if(path==="/multi/start" && request.method==="POST"){
