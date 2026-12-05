@@ -1,3 +1,4 @@
+// STAGE18 RATE SAFE: unified metadata cache, durable rate backoff, coin-local metadata rejection.
 // STAGE18 LOW-LOAD OVERVIEW: durable incremental history, shared rate-limit awareness, stale snapshots.
 // STAGE18 EQUITY OVERVIEW: fixed initial capital, display-only unified USDC balance; lifetime window removed.
 // STAGE18 PROPORTIONAL REDUCE + FRESH OPEN / REVERSAL + COPY RECENT EVENTS.
@@ -377,10 +378,25 @@ const n = (x: unknown) => Number(x);
 const validAddress = (x: string) => /^0x[0-9a-fA-F]{40}$/.test(x);
 const keyFormat = (x: string) => /^0x[0-9a-fA-F]{64}$/.test(x);
 const normalizeKey = (x?: string) => x ? (x.startsWith('0x') ? x : `0x${x}`) : '';
+// Share the cooldown across the live-copy execution and controller HTTP paths.
+let liveCopyRateUntil=0;
+export function liveCopyRateDeadline(){return liveCopyRateUntil;}
+export function restoreLiveCopyRateDeadline(until:number){if(Number.isFinite(until))liveCopyRateUntil=Math.max(liveCopyRateUntil,until);}
+export async function guardedLiveCopyFetch(url:string,init:RequestInit):Promise<Response>{
+  if(Date.now()<liveCopyRateUntil)throw Error('HYPERLIQUID_HTTP_429:LOCAL_BACKOFF');
+  const response=await fetch(url,init);
+  if(response.status===429){
+    const retry=response.headers.get('Retry-After');
+    const seconds=retry!==null?Number(retry):NaN;
+    const retryAt=Number.isFinite(seconds)?Date.now()+Math.max(0,seconds)*1000:Date.parse(retry||'');
+    liveCopyRateUntil=Math.max(liveCopyRateUntil,Date.now()+60_000,Number.isFinite(retryAt)?retryAt:0);
+  }
+  return response;
+}
 const post = async (url: string, body: unknown) => {
-  const r = await fetch(url, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify(body) });
+  const r = await guardedLiveCopyFetch(url, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify(body) });
   const raw = await r.text();
-  let data: any; try { data = JSON.parse(raw); } catch { throw Error(`NON_JSON_RESPONSE_${r.status}`); }
+  let data: any; try { data = JSON.parse(raw); } catch { if(!r.ok)throw Error(`HYPERLIQUID_HTTP_${r.status}:${raw.slice(0,120)}`); throw Error(`NON_JSON_RESPONSE_${r.status}`); }
   if (!r.ok) throw Error(`HYPERLIQUID_HTTP_${r.status}:${JSON.stringify(data).slice(0,250)}`);
   return data;
 };
@@ -424,17 +440,33 @@ async function sendAction(action: Record<string,unknown>, key: `0x${string}`, ma
 }
 // Metadata is independent of an account's positions. Cache it without caching
 // clearinghouseState, which must remain fresh before every exchange write.
+type MetaStorage={get<T>(key:string):Promise<T|undefined>;put(key:string,value:unknown):Promise<void>};
+const SHARED_META_KEY='live_copy_v23_stage15_metadata_cache';
+const SHARED_META_TTL=10*60_000;
 let liveCopyMetaCache: {value:any; expiresAt:number}|null=null;
 let liveCopyMetaInFlight: Promise<any>|null=null;
-async function cachedLiveCopyMeta():Promise<any>{
+function validLiveCopyMeta(value:any):boolean{
+  return Array.isArray(value?.universe)&&value.universe.length>0&&value.universe.every((a:any)=>
+    typeof a?.name==='string'&&Number.isInteger(a.szDecimals)&&a.szDecimals>=0&&a.szDecimals<=8);
+}
+export async function cachedLiveCopyMeta(storage?:MetaStorage):Promise<any>{
   if(liveCopyMetaCache && Date.now()<liveCopyMetaCache.expiresAt)return liveCopyMetaCache.value;
-  if(!liveCopyMetaInFlight)liveCopyMetaInFlight=info({type:'meta'}).then(value=>{
-    liveCopyMetaCache={value,expiresAt:Date.now()+10*60_000};return value;
-  }).finally(()=>{liveCopyMetaInFlight=null;});
+  if(!liveCopyMetaInFlight)liveCopyMetaInFlight=(async()=>{
+    const stored=storage?await storage.get<{at:number;universe:any[]}>(SHARED_META_KEY):undefined;
+    if(stored&&Date.now()-stored.at<SHARED_META_TTL&&Date.now()>=stored.at&&validLiveCopyMeta(stored)){
+      liveCopyMetaCache={value:{universe:stored.universe},expiresAt:stored.at+SHARED_META_TTL};
+      return liveCopyMetaCache.value;
+    }
+    const value=await info({type:'meta'});
+    if(!validLiveCopyMeta(value))throw Error('META_INVALID_RESPONSE');
+    const at=Date.now();
+    if(storage)await storage.put(SHARED_META_KEY,{at,universe:value.universe});
+    liveCopyMetaCache={value,expiresAt:at+SHARED_META_TTL};return value;
+  })().finally(()=>{liveCopyMetaInFlight=null;});
   return liveCopyMetaInFlight;
 }
-export async function resolveCoinLeverage(coin:string):Promise<{preferredLeverage:number;maxLeverage:number;selectedLeverage:number}>{
-  const meta=await cachedLiveCopyMeta();
+export async function resolveCoinLeverage(coin:string,storage?:MetaStorage):Promise<{preferredLeverage:number;maxLeverage:number;selectedLeverage:number}>{
+  const meta=await cachedLiveCopyMeta(storage);
   const asset=(meta?.universe||[]).find((a:any)=>a?.name===coin);
   const maxLeverage=Number(asset?.maxLeverage);
   if(!Number.isFinite(maxLeverage)||maxLeverage<1)
@@ -442,12 +474,11 @@ export async function resolveCoinLeverage(coin:string):Promise<{preferredLeverag
   return {preferredLeverage:LIVE_COPY_PREFERRED_LEVERAGE,maxLeverage,
     selectedLeverage:Math.min(LIVE_COPY_PREFERRED_LEVERAGE,maxLeverage)};
 }
-export async function readLiveAccount(env: LiveCopyEnv) {
+export async function readLiveAccount(env: LiveCopyEnv,storage?:MetaStorage) {
   const master = env.HYPERLIQUID_MASTER_ACCOUNT?.trim() || '';
   if (!validAddress(master)) throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');
-  const [state,meta] = await Promise.all([
-    info({type:'clearinghouseState',user:master}), cachedLiveCopyMeta()
-  ]);
+  const meta=await cachedLiveCopyMeta(storage);
+  const state=await info({type:'clearinghouseState',user:master});
   if(!Array.isArray(state?.assetPositions)||!Array.isArray(meta?.universe)||!meta.universe.length||state.assetPositions.some((e:any)=>!e?.position||typeof e.position.coin!=='string'||e.position.szi===null||e.position.szi===''||!Number.isFinite(Number(e.position.szi))))throw Error('INVALID_ACCOUNT_SNAPSHOT');
   const positions = state.assetPositions.map((entry:any) => {
     const p = entry.position || {};
@@ -496,6 +527,8 @@ export async function executeLiveIoc(env: LiveCopyEnv, intent: LiveOrderIntent, 
     const selectedLeverage=Math.min(LIVE_COPY_PREFERRED_LEVERAGE,coinMaxLeverage);
     // Configure the lower of our preferred leverage and the exchange max for this coin.
     // Exchange confirms this action before any opening/add order is submitted.
+    const verifiedExisting=!!pos&&Number(pos.leverage?.value)===selectedLeverage&&pos.leverage?.type===LIVE_COPY_LEVERAGE_MODE;
+    if(!verifiedExisting){
     let leverageResponse:any;
     try {
       leverageResponse = await sendAction({type:'updateLeverage',asset:asset.assetId,isCross:LIVE_COPY_LEVERAGE_MODE==='cross',leverage:selectedLeverage},key as `0x${string}`,master);
@@ -504,6 +537,7 @@ export async function executeLiveIoc(env: LiveCopyEnv, intent: LiveOrderIntent, 
     }
     if (leverageResponse?.status !== 'ok' || leverageResponse?.response?.type !== 'default')
       return {...base,status:'REJECTED',raw:leverageResponse};
+    }
   }
   const px = n(intent.referencePrice);
   if (!intent.reduceOnly && qty*px < DEFAULT_MIN_NOTIONAL) return {...base,status:'REJECTED'};
@@ -912,6 +946,10 @@ namespace M_live_copy_controller_v2_3_stage15 {
   const readLiveAccount = M_live_copy_execution_v2_3.readLiveAccount;
   const resolveCoinLeverage = M_live_copy_execution_v2_3.resolveCoinLeverage;
   const executeLiveIoc = M_live_copy_execution_v2_3.executeLiveIoc;
+  const sharedMeta = M_live_copy_execution_v2_3.cachedLiveCopyMeta;
+  const guardedHLFetch = M_live_copy_execution_v2_3.guardedLiveCopyFetch;
+  const rateDeadline = M_live_copy_execution_v2_3.liveCopyRateDeadline;
+  const restoreRateDeadline = M_live_copy_execution_v2_3.restoreLiveCopyRateDeadline;
   type LiveCopyEnv = M_live_copy_execution_v2_3.LiveCopyEnv;
   const closeOwnedPosition = M_live_copy_manual_close_v2_3_stage12.closeOwnedPosition;
   const closeAllOwned = M_live_copy_manual_close_v2_3_stage12.closeAllOwned;
@@ -948,7 +986,7 @@ export class LiveCopyControllerStage7 {
   // Accounting only: never substitute unified balances into order execution checks.
   private async overviewBalances(account:Awaited<ReturnType<typeof readLiveAccount>>,displayInfo?: (type:string)=>Promise<any>){
     const info=async(type:string)=>{
-      const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:account.masterAccount})});
+      const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:account.masterAccount})});
       if(!r.ok)throw Error('OVERVIEW_'+type+'_HTTP_'+r.status);
       return await r.json() as any;
     };
@@ -1004,7 +1042,7 @@ export class LiveCopyControllerStage7 {
       this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY),
       this.state.storage.get<number>(this.OVERVIEW_RETRY_KEY)]);
     if(this.mutationRunning||this.resetRunning||this.lifetimeAccountingBusy)return 'TRADING_BUSY';
-    const until=Math.max(trade?trade+30_000:0,reconcile?reconcile+30_000:0,dashboard||0,this.overviewPauseUntil);
+    const until=Math.max(rateDeadline(),trade?trade+30_000:0,reconcile?reconcile+30_000:0,dashboard||0,this.overviewPauseUntil);
     return Date.now()<until?'RATE_BACKOFF_UNTIL:'+until:null;
   }
   private async overviewNote429(error:unknown){
@@ -1012,13 +1050,13 @@ export class LiveCopyControllerStage7 {
     if(Date.now()<this.overviewPauseUntil)return;
     const until=Date.now()+120_000;
     this.overviewPauseUntil=Math.max(this.overviewPauseUntil,until);
-    // Do not write the trading RATE_KEY. Its existing safety/backoff owns orders.
+    // Dashboard cooldown is longer than the shared exchange cooldown; keep it separate.
     await this.state.storage.put(this.OVERVIEW_RETRY_KEY,this.overviewPauseUntil);
   }
   private async overviewInfo(wallet:string,type:string,extra:any={}){
     const blocked=await this.overviewBlocked();if(blocked)throw Error('OVERVIEW_DEFERRED:'+blocked);
     try{
-      const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:wallet,...extra})});
+      const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user:wallet,...extra})});
       if(!r.ok)throw Error('OVERVIEW_'+type+'_HTTP_'+r.status);
       return await r.json();
     }catch(e){await this.overviewNote429(e);throw e;}
@@ -1193,7 +1231,7 @@ export class LiveCopyControllerStage7 {
     const prior=await this.lifetimeSaved();
     if(prior&&(prior.start_ms!==start||prior.initial_unrealized_usd!==initialUnreal||prior.initial_flat!==true)&&body.replace_baseline!==true)throw Error('ACCOUNTING_BASELINE_ALREADY_SAVED_CONFIRM_CHANGE');
     const end=Date.now();let requests=0;const warnings:string[]=[];
-    const info=async(type:string,extra:any={})=>{if(++requests>40)throw Error('ACCOUNTING_REQUEST_BUDGET_EXCEEDED');const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user,...extra})});if(!r.ok)throw Error('ACCOUNTING_'+type+'_HTTP_'+r.status);return await r.json();};
+    const info=async(type:string,extra:any={})=>{if(++requests>40)throw Error('ACCOUNTING_REQUEST_BUDGET_EXCEEDED');const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type,user,...extra})});if(!r.ok)throw Error('ACCOUNTING_'+type+'_HTTP_'+r.status);return await r.json();};
     const num=(v:any,label:string)=>{if(v===null||v===undefined||v===''||!Number.isFinite(Number(v)))throw Error('INVALID_ACCOUNTING_NUMBER:'+label);return Number(v);};
     // Inclusive time ranges split into disjoint windows; no lost fills at a page boundary.
     // At 500 returned rows assume a possible cap even for endpoints allowing 2000.
@@ -1216,7 +1254,7 @@ export class LiveCopyControllerStage7 {
     if(raw.some(f=>Number(f.time)===start)||fundingRows.some(f=>Number(f.time)===start)||cashRows.some(r=>r!==fundingAnchor&&Number(r.time)===start))warnings.push('ACCOUNTING_FUNDING_TIMESTAMP_ORDER_AMBIGUOUS');
     const portfolio=await info('portfolio');
     if(!Array.isArray(portfolio))throw Error('INVALID_ACCOUNTING_PORTFOLIO');
-    const account=await readLiveAccount(this.env),balances=await this.displayBalances(account),captured=Date.now();
+    const account=await readLiveAccount(this.env,this.state.storage),balances=await this.displayBalances(account),captured=Date.now();
     const tail=await info('userFillsByTime',{startTime:end+1,endTime:captured,aggregateByTime:false});
     const fundingTail=await info('userFunding',{startTime:end+1,endTime:captured});
     const cashTail=await info('userNonFundingLedgerUpdates',{startTime:end+1,endTime:captured});
@@ -1325,13 +1363,24 @@ export class LiveCopyControllerStage7 {
   private readonly RATE_KEY='live_copy_v23_stage15_read_rate_retry_after';
   private async markMids():Promise<Record<string,string>>{
     if(this.markCache&&Date.now()-this.markCache.at<2000)return this.markCache.mids;
-    const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
+    const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
     if(!r.ok)throw Error('MARK_PRICE_HTTP_'+r.status);
     const mids=await r.json() as Record<string,string>;
     this.markCache={at:Date.now(),mids};return mids;
   }
+  private async restoreRateBackoff(){
+    const until=Math.max(await this.state.storage.get<number>(this.RATE_KEY)||0,await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0);
+    restoreRateDeadline(until);
+  }
+  private async persistRateBackoff(){
+    const until=rateDeadline();
+    if(until>Date.now()&&until>(await this.state.storage.get<number>(this.RATE_KEY)||0))await this.state.storage.put(this.RATE_KEY,until);
+  }
   private async deferRateLimit(coin:string,detail:string){
-    const retryAfter=Date.now()+60_000;
+    // A local backoff rejection must not extend itself indefinitely.
+    const existing=Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0);
+    const retryAfter=existing>Date.now()?existing:Date.now()+60_000;
+    restoreRateDeadline(retryAfter);
     await this.state.storage.put(this.RATE_KEY,retryAfter);
     const latest=await this.load();this.audit(latest,'HYPERLIQUID_RATE_LIMIT_BACKOFF',coin,detail.slice(0,160));await this.save(latest);
     return retryAfter;
@@ -1385,35 +1434,35 @@ export class LiveCopyControllerStage7 {
     if(this.recoveryInFlight)return;
     this.recoveryInFlight=true;
     try{
-      if(Date.now()<(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))return;
+      if(Date.now()<Math.max(rateDeadline(),await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))return;
       const pending=await this.state.storage.get<Record<string,{lastCheck:number}>>('live_copy_v23_pending_exchange')||{};
       const candidates=Object.entries(pending).filter(([,x])=>Date.now()-(Number(x.lastCheck)||0)>=this.RECONCILE_INTERVAL_MS).sort((a,b)=>(Number(a[1].lastCheck)||0)-(Number(b[1].lastCheck)||0)).slice(0,8);
       if(!candidates.length)return;
       const user=this.env.HYPERLIQUID_MASTER_ACCOUNT?.trim()||'';
       let shared:Promise<{account:Awaited<ReturnType<typeof readLiveAccount>>;openOrders:any[];at:number}>|undefined;
       const getShared=()=>shared ||= (async()=>{
-        const account=await readLiveAccount(this.env);
-        const response=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
+        const account=await readLiveAccount(this.env,this.state.storage);
+        const response=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
         if(!response.ok)throw Error('RECONCILE_HTTP_'+response.status);
         const openOrders=await response.json() as any[];
         if(!Array.isArray(openOrders)||openOrders.some(o=>typeof o?.coin!=='string'))throw Error('OPEN_ORDERS_INVALID_RESPONSE');
         return {account,openOrders,at:Date.now()};
       })();
       for(const [coin] of candidates){
-        if(Date.now()<(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))break;
+        if(Date.now()<Math.max(rateDeadline(),await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))break;
         await this.reconcileOneIsolatedCoin(coin,getShared);
       }
     }finally{this.recoveryInFlight=false;}
   }
   private async reconcileOneIsolatedCoin(selectedCoin:string,getShared:()=>Promise<{account:Awaited<ReturnType<typeof readLiveAccount>>;openOrders:any[];at:number}>){
-    if(Date.now()<(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))return;
+    if(Date.now()<Math.max(rateDeadline(),await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))return;
     const pending=await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange')||{};
     const candidates=Object.entries(pending).filter(([,x])=>Date.now()-(Number(x.lastCheck)||0)>=this.RECONCILE_INTERVAL_MS).sort((a,b)=>(Number(a[1].lastCheck)||0)-(Number(b[1].lastCheck)||0)||a[0].localeCompare(b[0]));
     if(!candidates.length)return;
     const user=this.env.HYPERLIQUID_MASTER_ACCOUNT?.trim()||'';
     if(!/^0x[0-9a-fA-F]{40}$/.test(user))return;
     const postInfo=async(body:any):Promise<any>=>{
-      const response=await fetch('https://api.hyperliquid.xyz/info',{
+      const response=await guardedHLFetch('https://api.hyperliquid.xyz/info',{
         method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
       if(response.status===429){
         await this.state.storage.put(this.RECONCILE_BACKOFF_KEY,Date.now()+90000);
@@ -1749,13 +1798,12 @@ export class LiveCopyControllerStage7 {
     if(!previous){this.audit(snap,'MARKET_CLOSE_QUEUED',coin,`owned=${qty}; source_target=${target}; close_before_reverse`);await this.save(snap);}
     return true;
   }
-  private async processMarketCloseTasks(onlyCoin?:string,allowReverseOpen=false){
+  private async processMarketCloseTasks(onlyCoin?:string,allowReverseOpen=false,ownedOnly=false){
     const snap=await this.load();if(!this.liveAuthorized(snap))return;
-    if(Date.now()<(await this.state.storage.get<number>(this.RATE_KEY)||0))return;
-    if(Date.now()<(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))return;
+    if(Date.now()<Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0,await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0))return;
     const tasks=await this.marketCloseTasks();const pending=await this.state.storage.get<Record<string,{intentId:string}>>('live_copy_v23_pending_exchange')||{};
     const ledger=await this.ledger();
-    const candidates=Object.values(tasks).filter(t=>(!onlyCoin||t.coin===onlyCoin)&&!pending[t.coin]&&Date.now()-t.lastAttempt>=10000)
+    const candidates=Object.values(tasks).filter(t=>(!onlyCoin||t.coin===onlyCoin)&&!pending[t.coin]&&(!ownedOnly||Math.abs(ledger.confirmedByCoin[t.coin]||0)>1e-9)&&Date.now()-t.lastAttempt>=10000)
       .sort((a,b)=>a.lastAttempt-b.lastAttempt);
     // One close attempt per cycle, in oldest-first order; never use a stale account snapshot after a write.
     const task=candidates[0];if(!task)return;
@@ -1767,11 +1815,11 @@ export class LiveCopyControllerStage7 {
     const log=async(kind:string,detail:string)=>{const latest=await this.load();this.audit(latest,kind,coin,detail);await this.save(latest);};
     let intentId:string|undefined;
     try{
-      const account=await readLiveAccount(this.env);
+      const account=await readLiveAccount(this.env,this.state.storage);
       const asset=account.assetMeta.find(a=>a.coin===coin);
       if(!asset||!Number.isInteger(asset.szDecimals)||asset.szDecimals<0||asset.szDecimals>8)throw Error('MARKET_CLOSE_INVALID_PRECISION');
       const user=account.masterAccount;
-      const orderResponse=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
+      const orderResponse=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
       if(!orderResponse.ok)throw Error('MARKET_CLOSE_OPEN_ORDERS_HTTP_'+orderResponse.status);
       const orders=await orderResponse.json() as any[];
       if(!Array.isArray(orders)||orders.some(o=>typeof o?.coin!=='string'))throw Error('MARKET_CLOSE_INVALID_OPEN_ORDERS');
@@ -1795,6 +1843,12 @@ export class LiveCopyControllerStage7 {
         const referencePrice=Number((await this.markMids())[coin]);
         if(!Number.isFinite(referencePrice)||referencePrice<=0)throw Error('REVERSAL_INVALID_MARK_PRICE');
         const selectedLeverage=Math.min(LIVE_COPY_PREFERRED_LEVERAGE,Number(asset.maxLeverage));
+        if(!Number.isFinite(selectedLeverage)||selectedLeverage<1){
+          // Already independently verified flat. Retire only the completed close task;
+          // never submit an opposite OPEN without valid leverage metadata.
+          delete latest.coins[coin];this.audit(latest,'REVERSAL_OPEN_SKIPPED_METADATA',coin,'exchange flat; next fresh increase');await this.save(latest);
+          delete currentTasks[coin];await this.state.storage.put(CLOSE_TASKS_KEY,currentTasks);return;
+        }
         const initialQty=liveCopyInitialEntryQty(referencePrice,asset.szDecimals,selectedLeverage);
         const record:Coin={coin,anchorTargetQty:current.sourceTarget,scale:initialQty/Math.abs(current.sourceTarget),confirmedOwnQty:0,pendingIntentId:null,
           suspended:false,lastFillId:current.sourceFillId,lastWhaleTarget:current.sourceTarget,lastPrice:referencePrice,
@@ -1891,9 +1945,10 @@ export class LiveCopyControllerStage7 {
     if(this.resetRunning)return;
     if(this.mutationRunning){if((await this.load()).mode==='RUNNING'&&this.state.storage.setAlarm)await this.state.storage.setAlarm(Date.now()+5000);return;}
     this.mutationRunning=true;this.activeOperations++;
-    try{await this.alarmCore();}finally{this.activeOperations--;this.mutationRunning=false;}
+    try{await this.restoreRateBackoff();await this.alarmCore();}finally{try{await this.persistRateBackoff();}finally{this.activeOperations--;this.mutationRunning=false;}}
   }
   private async alarmCore():Promise<void>{
+    let requestedRetry=0;
     if(await this.state.storage.get('live_copy_v23_reset_incomplete'))return;
     const s=await this.load();
     if(s.mode!=='RUNNING')return;
@@ -1902,6 +1957,7 @@ export class LiveCopyControllerStage7 {
         method:'POST',headers:{authorization:`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`,'content-type':'application/json'},body:'{}'
       }));
       const result:any=await response.json();
+      if(result.deferred&&Number.isFinite(Number(result.retry_after)))requestedRetry=Number(result.retry_after);
       if(result.error==='MUTATION_BUSY'){
         if((await this.load()).mode==='RUNNING'&&this.state.storage.setAlarm)await this.state.storage.setAlarm(Date.now()+5000);
         return;
@@ -1919,8 +1975,8 @@ export class LiveCopyControllerStage7 {
       latest.mode='STOPPED';await this.save(latest);return;
     }
     if((await this.load()).mode==='RUNNING'&&this.state.storage.setAlarm){
-      const retryAfter=await this.state.storage.get<number>(this.RATE_KEY)||0;
-      await this.state.storage.setAlarm(Math.max(Date.now()+5000,retryAfter));
+      const retryAfter=Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0,await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0);
+      await this.state.storage.setAlarm(Math.max(Date.now()+5000,retryAfter,requestedRetry));
     }
   }
   private async ledger(){return await this.state.storage.get<LiveLedger>('live_copy_v23_ledger')||emptyLiveLedger();}
@@ -1951,8 +2007,10 @@ export class LiveCopyControllerStage7 {
     try{
       if(request.method==='POST'&&await this.state.storage.get('live_copy_v23_reset_incomplete'))
         return json({ok:false,error:'FULL_RESET_INCOMPLETE_RETRY_RESET'},409);
+      const usesExchange=path!=='/status'&&path!=='/accounting-history';
+      if(usesExchange)await this.restoreRateBackoff();
       return await this.fetchCore(request);
-    }finally{this.activeOperations--;if(mutation)this.mutationRunning=false;}
+    }finally{try{if(path!=='/status'&&path!=='/accounting-history')await this.persistRateBackoff();}finally{this.activeOperations--;if(mutation)this.mutationRunning=false;}}
   }
   private async fullReset(request:Request):Promise<Response>{
     const storage=this.state.storage;
@@ -1980,13 +2038,13 @@ export class LiveCopyControllerStage7 {
         if(pass===1&&unresolved.length)await new Promise<void>(resolve=>setTimeout(resolve,2000));
         const user=this.env.HYPERLIQUID_MASTER_ACCOUNT?.trim()||'';
         if(!/^0x[0-9a-fA-F]{40}$/.test(user))throw Error('MASTER_ACCOUNT_NOT_CONFIGURED');
-        const stateResponse=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'clearinghouseState',user})});
+        const stateResponse=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'clearinghouseState',user})});
         if(!stateResponse.ok)throw Error('RESET_ACCOUNT_HTTP_'+stateResponse.status);
         const state:any=await stateResponse.json();
         if(!Array.isArray(state?.assetPositions)||state.assetPositions.some((e:any)=>e?.position?.szi===null||e?.position?.szi===undefined||!Number.isFinite(Number(e.position.szi))))throw Error('RESET_ACCOUNT_RESPONSE_INVALID');
         const positions=state.assetPositions.filter((e:any)=>Number(e.position.szi)!==0);
         if(positions.length)return json({ok:false,error:'RESET_EXCHANGE_POSITIONS_PRESENT',count:positions.length},409);
-        const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
+        const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'frontendOpenOrders',user})});
         if(!r.ok)throw Error('RESET_OPEN_ORDERS_HTTP_'+r.status);
         const orders=await r.json();if(!Array.isArray(orders))throw Error('RESET_OPEN_ORDERS_INVALID');
         if(orders.length)return json({ok:false,error:'RESET_EXCHANGE_ORDERS_PRESENT',count:orders.length},409);
@@ -2039,7 +2097,7 @@ export class LiveCopyControllerStage7 {
       this.overviewInFlight=true;this.overviewNextAttemptAt=now+this.OVERVIEW_INTERVAL_MS;
       try {
         const blocked=await this.overviewBlocked();if(blocked)return fallback(blocked);
-        const account=await readLiveAccount(this.env);
+        const account=await readLiveAccount(this.env,this.state.storage);
         const balances=await this.displayBalances(account,type=>this.overviewDisplayInfo(account.masterAccount.toLowerCase(),type));
         const captured=Date.now();
         const ledger=await this.ledger();
@@ -2082,7 +2140,7 @@ export class LiveCopyControllerStage7 {
       }catch(e){await this.overviewNote429(e);return fallback(String(e));}
       finally{this.overviewInFlight=false;}
     }
-    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_LOW_LOAD_OVERVIEW',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
+    if(request.method==='GET'&&path==='/status')return json({ok:true,version:'V2.3_STAGE18_RATE_SAFE_METADATA',market_close_tasks:Object.values(await this.marketCloseTasks()),reset_incomplete:!!(await this.state.storage.get('live_copy_v23_reset_incomplete')),mode:s.mode,auto_sync_enabled:s.mode==='RUNNING',poll_interval_seconds:5,live_execution_wired:true,manual_close_wired:true,session_kind:s.sessionKind||'DRY_RUN',live_session_authorized:this.liveAuthorized(s),manual_close_enabled:this.env.LIVE_COPY_TRADING_ENABLED==='true'&&(this.env as any).LIVE_COPY_MANUAL_CLOSE_ENABLED==='true',trading_enabled:this.liveAuthorized(s),auto_execution_configured:this.liveEnabled(),started_at:s.startedAt,coins:Object.values(s.coins),recent:s.recent,skipped_coins:Object.entries(s.skippedCoins||{}).map(([coin,item])=>({coin,...item})).sort((a,b)=>b.at-a.at),processed_event_ids:Object.keys(s.seen).length,ledger_intents:Object.keys((await this.ledger()).intents).length,pending_exchange_coins:Object.keys((await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange'))||{}),pending_exchange_reason:'ONLY_UNRESOLVED_EXCHANGE_WRITES',rate_backoff_until:Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0),reconcile_backoff_until:(await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY))||0,reconcile_interval_seconds:this.RECONCILE_INTERVAL_MS/1000,pending_exchange_details:Object.entries((await this.state.storage.get<Record<string,{intentId:string;firstSeen:number;lastCheck:number;emptyChecks:number;flatUnknownChecks?:number;flatUnknownLastAt?:number;ownedChecks?:number;ownedLastAt?:number;ownedFingerprint?:string}>>('live_copy_v23_pending_exchange'))||{}).map(([coin,p])=>({coin,...p})),source_rebase_coins:Object.values(s.coins).filter(c=>c.needsSourceRebase).map(c=>c.coin),direction_mismatch_coins:Object.values(s.coins).filter(c=>Math.abs(c.confirmedOwnQty)>1e-9&&Math.abs(c.lastWhaleTarget)>1e-9&&Math.sign(c.confirmedOwnQty)!==Math.sign(c.lastWhaleTarget)).map(c=>c.coin)});
     if(request.method==='GET'&&path==='/archive-summary'){
       const history=await this.state.storage.get<Array<{at:number;key:string;intents:number;unresolved:number}>>('live_copy_v23_archive_index')||[];
       return json({ok:true,archives:history.slice(-50),total_archives:history.length,read_only:true});
@@ -2097,7 +2155,7 @@ export class LiveCopyControllerStage7 {
       return json({ok:true,capital_reference_usd:100,session_started_at:s.startedAt,source:'MANUAL_USER_100'});
     }
     if(path==='/stop'){this.liveArmAt=null;await this.state.storage.put('live_copy_v23_stage15_live_arm',null);s.mode='STOPPED';this.audit(s,'STOP');await this.save(s);if(this.state.storage.deleteAlarm)await this.state.storage.deleteAlarm();return json({ok:true,mode:s.mode,positions_untouched:true});}
-    if(path==='/start'){this.liveArmAt=null;if(this.liveEnabled()&&body.confirm!=='START_REAL_HYPERLIQUID_COPY')return json({ok:false,error:'EXPLICIT_LIVE_CONFIRMATION_REQUIRED'},409);if(this.liveEnabled()){try{const account=await readLiveAccount(this.env);
+    if(path==='/start'){this.liveArmAt=null;if(this.liveEnabled()&&body.confirm!=='START_REAL_HYPERLIQUID_COPY')return json({ok:false,error:'EXPLICIT_LIVE_CONFIRMATION_REQUIRED'},409);if(this.liveEnabled()){try{const account=await readLiveAccount(this.env,this.state.storage);
           let ledger=await this.ledger();
           let report=reconcileCopyLedger(ledger,account.positions,account.assetMeta);
           // External manual close: never let a stale confirmed quantity prevent START
@@ -2114,14 +2172,14 @@ export class LiveCopyControllerStage7 {
               !Object.values(ledger.intents).some(i=>i.coin===r.coin&&unresolvedStatuses.has(i.status));
           });
           if(candidateRows.length===blockers.length && candidateRows.length>0){
-            const response=await fetch('https://api.hyperliquid.xyz/info',{
+            const response=await guardedHLFetch('https://api.hyperliquid.xyz/info',{
               method:'POST',headers:{'content-type':'application/json'},
               body:JSON.stringify({type:'frontendOpenOrders',user:account.masterAccount})});
             if(!response.ok)throw Error('MANUAL_CLOSE_OPEN_ORDERS_HTTP_'+response.status);
             const openOrders=await response.json() as any[];
             if(!Array.isArray(openOrders))throw Error('MANUAL_CLOSE_OPEN_ORDERS_INVALID');
             // A second fresh account snapshot is required before altering local accounting.
-            const verified=await readLiveAccount(this.env);
+            const verified=await readLiveAccount(this.env,this.state.storage);
             const allFlat=candidateRows.every(r=>{
               const d=verified.assetMeta.find(a=>a.coin===r.coin)?.szDecimals;
               const epsilon=d===undefined?0:0.51*10**(-d);
@@ -2173,7 +2231,7 @@ export class LiveCopyControllerStage7 {
         const outstandingStatuses=new Set(['PREPARED','SUBMITTING','UNKNOWN','PARTIAL']);
         const olderPending=await this.state.storage.get<Record<string,unknown>>('live_copy_v23_pending_exchange')||{};
         if(historicalIntents.length||openCoins.length||Object.keys(olderPending).length){
-          const first=await readLiveAccount(this.env);
+          const first=await readLiveAccount(this.env,this.state.storage);
           const exchangeFlat=(account:any)=>!account.positions.some((p:any)=>Math.abs(p.qty)>1e-10);
           if(exchangeFlat(first)){
             // Never consider a just-submitted UNKNOWN/SUBMITTING write abandoned.
@@ -2185,7 +2243,7 @@ export class LiveCopyControllerStage7 {
                 detail:'Recent or undated exchange intents require reconciliation before a fresh start.',
                 unresolved_count:uncertain.length,quiet_period_ms:quietMs},409);
             const orders=async(user:string)=>{
-              const response=await fetch('https://api.hyperliquid.xyz/info',{
+              const response=await guardedHLFetch('https://api.hyperliquid.xyz/info',{
                 method:'POST',headers:{'content-type':'application/json'},
                 body:JSON.stringify({type:'frontendOpenOrders',user})});
               if(!response.ok)throw Error('FRESH_START_OPEN_ORDERS_HTTP_'+response.status);
@@ -2195,7 +2253,7 @@ export class LiveCopyControllerStage7 {
             };
             const firstOrders=await orders(first.masterAccount);
             if(firstOrders.length)return json({ok:false,error:'FRESH_START_OPEN_ORDERS_PRESENT',count:firstOrders.length},409);
-            const second=await readLiveAccount(this.env);
+            const second=await readLiveAccount(this.env,this.state.storage);
             if(second.masterAccount!==first.masterAccount||!exchangeFlat(second))
               return json({ok:false,error:'FRESH_START_EXCHANGE_NOT_FLAT_ON_RECHECK'},409);
             const secondOrders=await orders(second.masterAccount);
@@ -2246,7 +2304,7 @@ export class LiveCopyControllerStage7 {
           // Never fabricate a historical start balance on a running session.
         }
         try {
-          const baseAccount=await readLiveAccount(this.env);
+          const baseAccount=await readLiveAccount(this.env,this.state.storage);
           const balance=await this.overviewBalances(baseAccount);
           await this.state.storage.put('live_copy_v23_overview_pending_baseline',{
             accountValue:balance.equity,source:balance.source,at:Date.now()
@@ -2269,7 +2327,7 @@ export class LiveCopyControllerStage7 {
       if(s.mode==='RUNNING'&&((s.sessionKind==='LIVE'&&!this.liveAuthorized(s))||(s.sessionKind!=='LIVE'&&this.liveEnabled()))){await this.halt('LIVE_SESSION_NOT_AUTHORIZED_OR_CONFIGURATION_CHANGED');return json({ok:false,error:'LIVE_SESSION_NOT_AUTHORIZED_OR_CONFIGURATION_CHANGED',stopped:true},409);}
       if(s.mode!=='RUNNING')return json({ok:false,error:'STOPPED'},409);
       if(!this.env.DB){await this.halt('DB_BINDING_MISSING');return json({ok:false,error:'DB_BINDING_MISSING',stopped:true},503);}
-      const rateRetryAfter=await this.state.storage.get<number>(this.RATE_KEY)||0;
+      const rateRetryAfter=Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0,await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0);
       if(Date.now()<rateRetryAfter)return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:rateRetryAfter,processed:0,ignored:0});
       type Cursor={session:string;rowid:number};
       let cursor=await this.state.storage.get<Cursor>('live_copy_v23_d1_cursor');
@@ -2282,8 +2340,13 @@ export class LiveCopyControllerStage7 {
         return json({ok:true,bootstrapped:true,session:cursor.session,rowid:cursor.rowid,processed:0,trading_enabled:this.liveEnabled()});
       }
       await this.reconcileIsolatedCoins();
-      const closeRetryAfter=await this.state.storage.get<number>(this.RATE_KEY)||0;
+      const closeRetryAfter=Math.max(rateDeadline(),await this.state.storage.get<number>(this.RATE_KEY)||0,await this.state.storage.get<number>(this.RECONCILE_BACKOFF_KEY)||0);
       if(Date.now()<closeRetryAfter)return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:closeRetryAfter,processed:0,ignored:0,cursor});
+      await this.processMarketCloseTasks(undefined,false,true);
+      if(Date.now()<rateDeadline()){
+        await this.persistRateBackoff();
+        return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:rateDeadline(),processed:0,ignored:0,cursor});
+      }
       // SKIP -> RECORD -> NEXT: never replay an earlier public fill as a delayed order.
       // The next fresh fill must become the new source anchor after isolation clears.
       await this.state.storage.put('live_copy_v23_coin_recovery_queue',{});
@@ -2291,35 +2354,26 @@ export class LiveCopyControllerStage7 {
       // Fetch metadata ONLY when source fills are waiting. A dashboard REFRESH
       // is read-only and must never trigger a /meta request or stop LIVE.
       if(!(rows.results||[]).length){await this.processMarketCloseTasks(undefined,true);return json({ok:true,trading_enabled:this.liveAuthorized(await this.load()),processed:0,ignored:0,cursor,has_more:false});}
-      const META_KEY='live_copy_v23_stage15_metadata_cache';
       const META_RETRY_KEY='live_copy_v23_stage15_meta_retry_after';
       const now=Date.now();
-      const cached=await this.state.storage.get<{at:number;universe:Array<{name:string;szDecimals:number}>}>(META_KEY);
-      let universe=(cached&&now-cached.at<10*60*1000&&Array.isArray(cached.universe))?cached.universe:null;
-      if(!universe){
-        const retryAfter=await this.state.storage.get<number>(META_RETRY_KEY)||0;
-        if(now<retryAfter)return json({ok:true,deferred:true,reason:'METADATA_BACKOFF',retry_after:retryAfter,processed:0,ignored:0,cursor,trading_enabled:this.liveAuthorized(s)});
-        try{
-          const response=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'meta'})});
-          if(!response.ok)throw Error('META_HTTP_'+response.status);
-          const data:any=await response.json();
-          if(!Array.isArray(data?.universe)||!data.universe.length||!data.universe.every((x:any)=>typeof x.name==='string'&&Number.isInteger(x.szDecimals)&&x.szDecimals>=0))throw Error('META_INVALID_RESPONSE');
-          universe=data.universe;
-          await this.state.storage.put(META_KEY,{at:now,universe});
-          await this.state.storage.put(META_RETRY_KEY,0);
-        }catch(error){
-          const retry=now+90_000;
-          await this.state.storage.put(META_RETRY_KEY,retry);
-          const latest=await this.load();
-          this.audit(latest,'METADATA_RETRY',undefined,String(error).slice(0,120));
-          await this.save(latest);
-          // No cursor advance, no simulated fill, no order. The next alarm retries.
-          return json({ok:true,deferred:true,reason:'METADATA_TEMPORARILY_UNAVAILABLE',retry_after:retry,processed:0,ignored:0,cursor,trading_enabled:this.liveAuthorized(latest)});
-        }
+      const metaRetry=await this.state.storage.get<number>(META_RETRY_KEY)||0;
+      if(now<metaRetry)return json({ok:true,deferred:true,reason:'METADATA_BACKOFF',retry_after:metaRetry,processed:0,ignored:0,cursor});
+      let universe:Array<{name:string;szDecimals:number;maxLeverage?:number}>;
+      try{universe=(await sharedMeta(this.state.storage)).universe;}
+      catch(error){
+        const detail=String(error);
+        const retry=/HTTP_429/.test(detail)?await this.deferRateLimit('META',detail):Date.now()+90_000;
+        await this.state.storage.put(META_RETRY_KEY,retry);
+        const latest=await this.load();this.audit(latest,'METADATA_RETRY',undefined,detail.slice(0,160));await this.save(latest);
+        return json({ok:true,deferred:true,reason:'METADATA_TEMPORARILY_UNAVAILABLE',retry_after:retry,processed:0,ignored:0,cursor});
       }
-      const precisions=new Map<string,number>(universe!.map(a=>[a.name,a.szDecimals]));
+      const precisions=new Map<string,number>(universe.map(a=>[a.name,a.szDecimals]));
       let processed=0,ignored=0;let failure:any=null;
       for(const row of rows.results||[]){
+        if(Date.now()<rateDeadline()){
+          await this.persistRateBackoff();
+          return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:rateDeadline(),processed,ignored,cursor,has_more:true});
+        }
         // A delayed D1 insert may have a NEW rowid but an OLD source timestamp.
         // Fresh sessions must never execute a fill that happened before START.
         const sourceAt=Number(row.at)<1e11?Number(row.at)*1000:Number(row.at);
@@ -2346,7 +2400,16 @@ export class LiveCopyControllerStage7 {
           failure={error:'INVALID_SOURCE_FILL',rowid:row.rowid};break;
         }
         const decimals=precisions.get(row.coin);
-        if(decimals===undefined){failure={error:'UNKNOWN_ASSET_PRECISION',coin:row.coin,rowid:row.rowid};break;}
+        if(decimals===undefined){
+          // No safe order can be sized. Preserve an owned close obligation, if any.
+          if(Date.now()-sourceAt<=120000&&sourceAt-Date.now()<=30000)
+            await this.rememberMarketClose(row.coin,Number(e.target_after),Number(e.price),Number(row.at),row.fill_id);
+          const snap=await this.load();
+          if(snap.coins[row.coin])snap.coins[row.coin].needsSourceRebase=true;
+          snap.seen[`${row.coin}:${row.fill_id}`]=Date.now();
+          this.audit(snap,'COIN_SIGNAL_SKIPPED_METADATA',row.coin,`UNKNOWN_ASSET_PRECISION; rowid=${row.rowid}; no replay`);await this.save(snap);
+          ignored++;cursor={session:row.session_id,rowid:row.rowid};await this.state.storage.put('live_copy_v23_d1_cursor',cursor);continue;
+        }
         const isolated=await this.state.storage.get<Record<string,{intentId:string}>>('live_copy_v23_pending_exchange')||{};
         if(isolated[row.coin]){
           // Recovery ran once at the beginning of this tick. No extra API burst.
@@ -2375,6 +2438,18 @@ export class LiveCopyControllerStage7 {
         const response=await this.fetchCore(new Request('https://live-copy.internal/event',{method:'POST',headers:{authorization:`Bearer ${this.env.LIVE_COPY_ADMIN_TOKEN}`,'content-type':'application/json'},body:JSON.stringify(event)}));
         const result:any=await response.json();
         if(!response.ok){
+          if(result.error==='COIN_LEVERAGE_METADATA_UNAVAILABLE'){
+            const detail=String(result.detail||'');
+            if(/HTTP_429/.test(detail)||Date.now()<rateDeadline()){
+              const retry=await this.deferRateLimit(row.coin,detail);
+              return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:retry,processed,ignored,cursor,pending_rowid:row.rowid,has_more:true});
+            }
+            // These are pre-reservation entry errors. Never guess leverage or send a delayed OPEN.
+            if(await this.cancelBadSignal(row.coin,row.fill_id,'COIN_LEVERAGE_METADATA_UNAVAILABLE:'+detail)){
+              const latest=await this.load();this.audit(latest,'COIN_SIGNAL_SKIPPED_METADATA',row.coin,`rowid=${row.rowid}; next fresh signal; ${detail}`);await this.save(latest);
+              ignored++;cursor={session:row.session_id,rowid:row.rowid};await this.state.storage.put('live_copy_v23_d1_cursor',cursor);continue;
+            }
+          }
           if(result.error==='READ_RATE_LIMIT_RETRY'){
             // Do not acknowledge the failing fill. It is retried from this same D1 row.
             return json({ok:true,deferred:true,reason:'HYPERLIQUID_HTTP_429',retry_after:result.retry_after,
@@ -2416,11 +2491,11 @@ export class LiveCopyControllerStage7 {
       return json({ok:!failure,trading_enabled:this.liveAuthorized(await this.load()),processed,ignored,cursor,failure,has_more:(rows.results||[]).length===100},failure?409:200);
     }
     if(path==='/reconcile'){
-      try{const account=await readLiveAccount(this.env);const report=reconcileCopyLedger(await this.ledger(),account.positions,account.assetMeta);this.audit(s,report.safeToTrade?'RECONCILE_OK':'RECONCILE_BLOCKED');await this.save(s);return json({ok:true,read_only:true,...report});}
+      try{const account=await readLiveAccount(this.env,this.state.storage);const report=reconcileCopyLedger(await this.ledger(),account.positions,account.assetMeta);this.audit(s,report.safeToTrade?'RECONCILE_OK':'RECONCILE_BLOCKED');await this.save(s);return json({ok:true,read_only:true,...report});}
       catch(e){return json({ok:false,error:'ACCOUNT_READ_FAILED',detail:String(e)},503);}
     }
     if(path==='/account'){
-      try { const account=await readLiveAccount(this.env);return json({ok:true,account}); }
+      try { const account=await readLiveAccount(this.env,this.state.storage);return json({ok:true,account}); }
       catch(e){return json({ok:false,error:'ACCOUNT_READ_FAILED',detail:String(e)},503);}
     }
     if(path==='/close'||path==='/close-all'){
@@ -2442,8 +2517,8 @@ export class LiveCopyControllerStage7 {
       };
       // Fetch fresh mark prices from exchange; entry price is NOT a current reference.
       exchange.positions=async()=>{
-        const a=await readLiveAccount(this.env);
-        const r=await fetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
+        const a=await readLiveAccount(this.env,this.state.storage);
+        const r=await guardedHLFetch('https://api.hyperliquid.xyz/info',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'allMids'})});
         if(!r.ok)throw Error('MID_PRICES_UNAVAILABLE');
         const mids=await r.json() as Record<string,string>;
         return a.positions.map((p:any)=>{
@@ -2465,6 +2540,7 @@ export class LiveCopyControllerStage7 {
     if(typeof coin!=='string'||!/^[A-Za-z0-9]{2,20}$/.test(coin)||typeof fill_id!=='string'||!fill_id||fill_id.length>180||!finite(whale_target_qty)||!finite(whale_before_qty)||!finite(price)||price<=0||!Number.isInteger(sz_decimals)||sz_decimals<0||sz_decimals>8||!finite(time)||time<=0)return json({ok:false,error:'INVALID_EVENT'},400);
     if(s.sessionKind==='LIVE'&&!this.liveAuthorized(s)){await this.halt('LIVE_EVENT_NOT_AUTHORIZED');return json({ok:false,error:'LIVE_EVENT_NOT_AUTHORIZED',stopped:true},409);}
     if(s.sessionKind!=='LIVE'&&this.liveEnabled()){await this.halt('DRY_RUN_CONFIG_CHANGED');return json({ok:false,error:'DRY_RUN_CONFIG_CHANGED',stopped:true},409);}
+    if(this.liveAuthorized(s)&&Date.now()<rateDeadline())return json({ok:false,error:'READ_RATE_LIMIT_RETRY',retry_after:rateDeadline(),detail:'LOCAL_BACKOFF'},503);
     const normalizedEventMs=time<1e11?time*1000:time;
     if(s.startedAt!==null&&normalizedEventMs<s.startedAt)return json({ok:true,ignored:true,reason:'BEFORE_SESSION_START',exchange_order_sent:false});
     if(this.liveAuthorized(s)){
@@ -2494,7 +2570,7 @@ export class LiveCopyControllerStage7 {
       if(!hasUnresolved && (isNewIncrease||isReversal) && Math.abs(manualLedger.confirmedByCoin[coin]||0)<1e-9){
         let actualQty:number;
         try{
-          const live=await readLiveAccount(this.env);
+          const live=await readLiveAccount(this.env,this.state.storage);
           actualQty=live.positions.find(p=>p.coin===coin)?.qty||0;
         }catch(err){
           const detail=String(err);
@@ -2552,11 +2628,12 @@ export class LiveCopyControllerStage7 {
         old.anchorTargetQty=whale_before_qty;
         this.audit(s,'COIN_TARGET_CATCHUP',coin,
           `confirmed_qty=${actual}; preserved_scale=${old.scale}; source_before=${whale_before_qty}`);
-      }else if(Math.abs(whale_before_qty)>1e-10&&!old.reversalAccumulating){
+      }else if(Math.abs(whale_before_qty)>1e-10&&!old.reversalAccumulating&&
+        (whale_before_qty*whale_target_qty<0||Math.abs(whale_target_qty)>Math.abs(whale_before_qty)+1e-10)){
         // No open exchange position: a fresh ADD may act as a new entry.
         // Base entry is $2 margin multiplied by this coin's selected leverage.
         let entryLeverage;
-        try{entryLeverage=await resolveCoinLeverage(coin);}
+        try{entryLeverage=await resolveCoinLeverage(coin,this.state.storage);}
         catch(e){return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:String(e)},503);}
         old.scale=liveCopyInitialEntryQty(price,sz_decimals,entryLeverage.selectedLeverage)
           /Math.abs(whale_target_qty||whale_before_qty);
@@ -2614,7 +2691,7 @@ export class LiveCopyControllerStage7 {
     let initialQty=0;
     if(freshEntry){
       let entryLeverage;
-      try{entryLeverage=await resolveCoinLeverage(coin);}
+      try{entryLeverage=await resolveCoinLeverage(coin,this.state.storage);}
       catch(e){return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:String(e)},503);}
       try{initialQty=liveCopyInitialEntryQty(price,sz_decimals,entryLeverage.selectedLeverage);}
       catch(e){return json({ok:false,error:'INVALID_SCALE',detail:String(e)},409);}
@@ -2661,7 +2738,7 @@ export class LiveCopyControllerStage7 {
     let account:Awaited<ReturnType<typeof readLiveAccount>>;
     let markPrice:number;
     try{
-      account=await readLiveAccount(this.env);
+      account=await readLiveAccount(this.env,this.state.storage);
       const mids=await this.markMids();
       markPrice=Number(mids[coin]);
       if(!Number.isFinite(markPrice)||markPrice<=0||Math.abs(markPrice-price)/markPrice>0.005)throw Error('STALE_SOURCE_PRICE');
@@ -2681,6 +2758,11 @@ export class LiveCopyControllerStage7 {
       const pendingIntent=Object.values(ledger.intents).find(i=>i.coin===coin&&['PREPARED','SUBMITTING','UNKNOWN','PARTIAL'].includes(i.status))!;
       await this.isolateExchangeCoin(coin,pendingIntent.id,pendingIntent.status);
       return json({ok:true,isolated:true,ignored:true,reason:'UNRESOLVED_COIN_INTENT',exchange_order_sent:false});
+    }
+    if(!preview.reduceOnly){
+      const asset=account.assetMeta.find(a=>a.coin===coin);
+      if(!asset||!Number.isFinite(Number(asset.maxLeverage))||Number(asset.maxLeverage)<1)
+        return json({ok:false,error:'COIN_LEVERAGE_METADATA_UNAVAILABLE',detail:'COIN_MAX_LEVERAGE_UNAVAILABLE:'+coin},503);
     }
     if(freshEntry){
       try{
