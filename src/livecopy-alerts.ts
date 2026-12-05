@@ -1,4 +1,4 @@
-// LIVE COPY V3.5.3 — same Worker Telegram alerts, no trading calls.
+// LIVE COPY V3.6 — same Worker Telegram alerts, no trading calls.
 // Import in existing index.ts and invoke runLiveCopyAlerts(env) from scheduled().
 // Existing DO storage holds notification state; no extra binding / D1.
 export type AlertEnv={TELEGRAM_BOT_TOKEN?:string;TELEGRAM_CHAT_ID?:string|number;LIVE_COPY_ADMIN_TOKEN?:string};
@@ -72,9 +72,16 @@ export function evaluate(old:any, result:any, now:number){
     condition(s,'watcher',d.source_error===true||!w||w.active!==true||lag===null||lag>2*MIN,
       `🚨 WATCHER няма актуални данни. ${d.source_error?'Source недостъпен':!w?.active?'WATCHER STOPPED':`последно обновяване ${lag===null?'неизвестно':Math.round(lag/1000)+' сек.'}`}.`,
       '✅ WATCHER отново получава актуални данни.',lines);
-    if(d.alarm_known===true)condition(s,'alarm',!Number.isFinite(d.alarm_at)||d.alarm_at<=now-90_000,
-      '🚨 LIVE COPY е RUNNING, но алармата за синхронизация липсва или е просрочена. Провери системата.',
-      '✅ Алармата за LIVE COPY отново е планирана.',lines);
+    // getAlarm() can be null during a running alarm. Heartbeat includes idle syncs.
+    // Durable heartbeat is persisted every 15s; allow that uncertainty when sampling.
+    const beat=Number(d.sync_last_ok_at)||Number(d.started_at)||0;
+    const backoffUntil=Math.max(Number(d.rate_backoff_until)||0,Number(w?.retry_after)||0);
+    if(d.alarm_known===true&&beat>0&&(backoffUntil<=now||now-beat<=75_000)){
+      const stalled=now-beat>75_000;
+      condition(s,'alarm',stalled,
+        `🚨 LIVE COPY е RUNNING, но няма потвърдена синхронизация от ${Math.round((now-beat)/1000)} сек. Провери системата.`,
+        '✅ LIVE COPY синхронизацията е възстановена.',lines,1);
+    }
     condition(s,'arm',d.session_kind==='LIVE'&&d.live_armed!==true,
       '🚨 LIVE COPY е RUNNING, но LIVE разрешението не е потвърдено.',
       '✅ LIVE разрешението отново е потвърдено.',lines);
